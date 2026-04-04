@@ -1,73 +1,101 @@
 import 'package:flutter/material.dart';
-import 'screens/splash_logo_screen.dart';
-import 'screens/splash_text_screen.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:provider/provider.dart';
 
-void main() {
-  runApp(const MyApp());
+// Import your new service
+import 'services/socket_service.dart'; 
+import 'providers/fleet_provider.dart';
+import 'screens/splash_screen.dart';
+import 'screens/login_screen.dart';
+import 'screens/home_shell.dart';
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  try {
+    // 1. Firebase initialization
+    if (Firebase.apps.isEmpty) {
+      await Firebase.initializeApp(
+        options: const FirebaseOptions(
+          apiKey: "AIzaSyBqQl-RzXVRIIEAjEDm19Oa_6L6BaCX4mg",
+          appId: "1:984834547745:android:686518ee7df78973b7c360",
+          messagingSenderId: "984834547745",
+          projectId: "nviq-fdc18",
+          storageBucket: "nviq-fdc18.appspot.com",
+        ),
+      );
+    }
+    debugPrint("✅ Firebase Initialized Successfully");
+
+    // 2. Initialize Socket Connection
+    // This starts listening for those truck movements immediately
+    SocketService().connectToServer();
+
+  } catch (e) {
+    debugPrint("❌ Init Error: $e");
+  }
+
+  runApp(const NVIQApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class NVIQApp extends StatelessWidget {
+  const NVIQApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      title: 'NViQ',
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => FleetProvider()),
+        // If you want to access socket data globally, you can add it here
+      ],
+      child: MaterialApp(
+        debugShowCheckedModeBanner: false,
+        title: 'NVIQ Fleet Tracking',
+        
+        theme: ThemeData(
+          brightness: Brightness.dark,
+          scaffoldBackgroundColor: const Color(0xFF0F172A),
+          primaryColor: const Color(0xFF3B82F6),
+          
+          textTheme: GoogleFonts.poppinsTextTheme().apply(
+            bodyColor: Colors.white,
+            displayColor: Colors.white,
+          ),
+          
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: const Color(0xFF3B82F6),
+            brightness: Brightness.dark,
+          ),
+          
+          useMaterial3: true,
+          appBarTheme: const AppBarTheme(
+            backgroundColor: Color(0xFF1E293B),
+            elevation: 0,
+          ),
+        ),
 
-      // 🎨 App Theme (makes it look professional)
-      theme: ThemeData(
-        primaryColor: Colors.black,
-        scaffoldBackgroundColor: Colors.white,
-        fontFamily: 'Roboto',
+        home: StreamBuilder<User?>(
+          stream: FirebaseAuth.instance.authStateChanges(),
+          builder: (context, snapshot) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
+              return const SplashScreen();
+            }
+            
+            if (snapshot.hasData && snapshot.data != null) {
+              return const HomeShell();
+            }
+            
+            return const LoginScreen();
+          },
+        ),
+
+        routes: {
+          '/login': (context) => const LoginScreen(),
+          '/home': (context) => const HomeShell(),
+        },
       ),
-
-      // 🚀 App Flow
-      initialRoute: '/',
-
-      routes: {
-        '/': (context) => SplashLogoScreen(),
-        '/splashText': (context) => SplashTextScreen(),
-
-        // Temporary Login Screen
-        '/login': (context) => Scaffold(
-              body: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Text(
-                      "Welcome to NViQ",
-                      style: TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 30),
-                    TextField(
-                      decoration: InputDecoration(
-                        labelText: "Email",
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 15),
-                    TextField(
-                      decoration: InputDecoration(
-                        labelText: "Password",
-                        border: OutlineInputBorder(),
-                      ),
-                      obscureText: true,
-                    ),
-                    const SizedBox(height: 20),
-                    ElevatedButton(
-                      onPressed: () {},
-                      child: const Text("Login"),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-      },
     );
   }
 }
