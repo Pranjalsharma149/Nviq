@@ -1,100 +1,169 @@
-import 'package:flutter/material.dart';
-import 'package:firebase_core/firebase_core.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:provider/provider.dart';
+// lib/main.dart
+//
+// NVIQ Fleet — App Entry Point
+// Wires FleetProvider + SocketService + NavigatorKey
 
-// Import your new service
-import 'services/socket_service.dart'; 
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+import 'package:google_fonts/google_fonts.dart';
+
 import 'providers/fleet_provider.dart';
-import 'screens/splash_screen.dart';
-import 'screens/login_screen.dart';
-import 'screens/home_shell.dart';
+import 'services/api_service.dart';
+import 'screens/dashboard_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  try {
-    // 1. Firebase initialization
-    if (Firebase.apps.isEmpty) {
-      await Firebase.initializeApp(
-        options: const FirebaseOptions(
-          apiKey: "AIzaSyBqQl-RzXVRIIEAjEDm19Oa_6L6BaCX4mg",
-          appId: "1:984834547745:android:686518ee7df78973b7c360",
-          messagingSenderId: "984834547745",
-          projectId: "nviq-fdc18",
-          storageBucket: "nviq-fdc18.appspot.com",
-        ),
-      );
-    }
-    debugPrint("✅ Firebase Initialized Successfully");
+  // Lock to portrait (optional — remove for landscape support)
+  await SystemChrome.setPreferredOrientations([
+    DeviceOrientation.portraitUp,
+    DeviceOrientation.portraitDown,
+  ]);
 
-    // 2. Initialize Socket Connection
-    // This starts listening for those truck movements immediately
-    SocketService().connectToServer();
+  // Dark status bar style
+  SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+    statusBarColor:          Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+  ));
 
-  } catch (e) {
-    debugPrint("❌ Init Error: $e");
-  }
-
-  runApp(const NVIQApp());
+  runApp(const NviqApp());
 }
 
-class NVIQApp extends StatelessWidget {
-  const NVIQApp({super.key});
+class NviqApp extends StatelessWidget {
+  const NviqApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => FleetProvider()),
-        // If you want to access socket data globally, you can add it here
       ],
       child: MaterialApp(
+        title: 'NVIQ Fleet',
         debugShowCheckedModeBanner: false,
-        title: 'NVIQ Fleet Tracking',
-        
         theme: ThemeData(
-          brightness: Brightness.dark,
-          scaffoldBackgroundColor: const Color(0xFF0F172A),
-          primaryColor: const Color(0xFF3B82F6),
-          
-          textTheme: GoogleFonts.poppinsTextTheme().apply(
-            bodyColor: Colors.white,
-            displayColor: Colors.white,
+          brightness:      Brightness.dark,
+          scaffoldBackgroundColor: const Color(0xff08080c),
+          colorScheme: ColorScheme.dark(
+            primary:   const Color(0xff3b82f6),
+            secondary: const Color(0xff10b981),
+            surface:   const Color(0xff12121e),
           ),
-          
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: const Color(0xFF3B82F6),
-            brightness: Brightness.dark,
+          textTheme: GoogleFonts.poppinsTextTheme(
+            ThemeData.dark().textTheme,
           ),
-          
           useMaterial3: true,
-          appBarTheme: const AppBarTheme(
-            backgroundColor: Color(0xFF1E293B),
-            elevation: 0,
-          ),
         ),
+        home: const _SplashGate(),
+      ),
+    );
+  }
+}
 
-        home: StreamBuilder<User?>(
-          stream: FirebaseAuth.instance.authStateChanges(),
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
-              return const SplashScreen();
-            }
-            
-            if (snapshot.hasData && snapshot.data != null) {
-              return const HomeShell();
-            }
-            
-            return const LoginScreen();
-          },
+/// Quick health-check splash — shows loading, then goes to Dashboard.
+/// Replace with a real login flow when needed.
+class _SplashGate extends StatefulWidget {
+  const _SplashGate();
+
+  @override
+  State<_SplashGate> createState() => _SplashGateState();
+}
+
+class _SplashGateState extends State<_SplashGate> {
+  bool _checking = true;
+  bool _serverOk  = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkServer();
+  }
+
+  Future<void> _checkServer() async {
+    final ok = await ApiService.checkHealth();
+    if (!mounted) return;
+    setState(() {
+      _serverOk  = ok;
+      _checking  = false;
+    });
+
+    // Proceed to dashboard regardless — app works offline with cached data
+    await Future.delayed(Duration(milliseconds: ok ? 600 : 1200));
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => const DashboardScreen()),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xff08080c),
+      body: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            // Logo
+            Container(
+              width: 100, height: 100,
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [Color(0xff1e3a8a), Color(0xff3b82f6)],
+                  begin: Alignment.topLeft,
+                  end:   Alignment.bottomRight,
+                ),
+                borderRadius: BorderRadius.circular(28),
+                boxShadow: [
+                  BoxShadow(
+                    color:      const Color(0xff3b82f6).withOpacity(0.3),
+                    blurRadius: 30,
+                    offset:     const Offset(0, 10),
+                  ),
+                ],
+              ),
+              child: const Icon(Icons.gps_fixed_rounded,
+                  color: Colors.white, size: 52),
+            ),
+            const SizedBox(height: 28),
+            Text('NVIQ',
+                style: GoogleFonts.poppins(
+                    color: Colors.white,
+                    fontSize: 36,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 4)),
+            Text('Fleet Intelligence',
+                style: GoogleFonts.poppins(
+                    color: Colors.white38, fontSize: 14)),
+            const SizedBox(height: 48),
+            if (_checking) ...[
+              const SizedBox(
+                width: 24, height: 24,
+                child: CircularProgressIndicator(
+                    color: Color(0xff3b82f6), strokeWidth: 2),
+              ),
+              const SizedBox(height: 14),
+              Text('Connecting to server…',
+                  style: GoogleFonts.poppins(
+                      color: Colors.white38, fontSize: 12)),
+            ] else ...[
+              Icon(
+                _serverOk ? Icons.check_circle_rounded : Icons.wifi_off_rounded,
+                color: _serverOk ? const Color(0xff10b981) : Colors.orange,
+                size: 28,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _serverOk
+                    ? 'Connected — Loading fleet…'
+                    : 'Offline mode — Cached data only',
+                style: GoogleFonts.poppins(
+                    color: _serverOk ? const Color(0xff10b981) : Colors.orange,
+                    fontSize: 12),
+              ),
+            ],
+          ],
         ),
-
-        routes: {
-          '/login': (context) => const LoginScreen(),
-          '/home': (context) => const HomeShell(),
-        },
       ),
     );
   }

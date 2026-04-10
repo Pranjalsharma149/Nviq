@@ -1,0 +1,12 @@
+{
+  "settings": "Ajustes",
+  "notifications": "Notificaciones",
+  "push_notif": "Notificaciones Push",
+  "sound_alerts": "Alertas de Sonido",
+  "live_tracking": "Rastreo en Vivo",
+  "language": "Idioma",
+  "version": "Versión",
+  "about": "Acerca de",
+  "display": "Pantalla",
+  "dark_mode": "Modo Oscuro"
+}

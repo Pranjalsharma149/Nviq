@@ -1,544 +1,430 @@
-import 'dart:async';
+// lib/services/api_service.dart
+//
+// This file is the SINGLE source of truth for all HTTP communication
+// between the Flutter app and the NVIQ Node.js backend (port 5000).
+//
+// ✅ Matches Vehicle model fields: lat/lng, vehicleReg, pocName, pocContact, type, etc.
+// ✅ Matches Alert model fields:   vehicleId, vehicleReg, type, priority, etc.
+// ✅ Auth: JWT stored in SharedPreferences, sent as Bearer token.
+// ✅ SKIP_AUTH=true in .env means backend accepts requests without token in dev.
+
 import 'dart:convert';
-import 'package:http/http.dart' as http;
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/vehicle_model.dart';
+import '../models/alert_model.dart';
 
 class ApiService {
-  // ================= CONFIGURATION =================
-  static const String baseUrl = "http://10.0.2.2:5000/api";
-  
-  // Timeout durations
-  static const Duration defaultTimeout = Duration(seconds: 10);
-  static const Duration timeout2G = Duration(seconds: 30);
-  static const Duration timeout3G = Duration(seconds: 20);
-  
-  // Current network type (can be updated dynamically)
-  static String _currentNetworkType = '4g';
-  
-  // ================= VEHICLES =================
-  
-  /// Register a new vehicle
-  static Future<bool> registerVehicle(Map<String, dynamic> data) async {
+  // ── Base URL — change to your server IP when testing on a real device ──────
+  // Emulator:     http://10.0.2.2:5000
+  // Real device:  http://192.168.x.x:5000   (your PC's local IP)
+  // Production:   https://api.yourdomain.com
+  static const String baseUrl = 'http://10.0.2.2:5000';
+
+  // ── Shared http client for connection reuse ────────────────────────────────
+  static final http.Client _client = http.Client();
+
+  // ── Request timeout ────────────────────────────────────────────────────────
+  static const Duration _timeout = Duration(seconds: 10);
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // AUTH HELPERS
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /// Returns headers with JWT if stored, otherwise plain JSON headers.
+  /// In dev with SKIP_AUTH=true the backend ignores the token anyway.
+  static Future<Map<String, String>> _headers() async {
     try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.post(
-        Uri.parse("$baseUrl/vehicles"),
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode(data),
-      ).timeout(timeout);
-      
-      return res.statusCode == 200 || res.statusCode == 201;
-    } on TimeoutException {
-      debugPrint("⏱️ Vehicle registration timeout");
-      return false;
-    } catch (e) {
-      debugPrint("❌ Register vehicle error: $e");
-      return false;
+      final prefs = await SharedPreferences.getInstance();
+      final token = prefs.getString('nviq_token') ?? '';
+      return {
+        'Content-Type': 'application/json',
+        if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+      };
+    } catch (_) {
+      return {'Content-Type': 'application/json'};
     }
   }
 
-  /// Fetch all live vehicles
-  static Future<List<dynamic>> fetchLiveVehicles({bool minimal = false}) async {
+  /// Save JWT after login / register.
+  static Future<void> saveToken(String token) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('nviq_token', token);
+  }
+
+  /// Clear JWT on logout.
+  static Future<void> clearToken() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('nviq_token');
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // AUTH
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /// POST /api/auth/login
+  /// Returns { success, token, data: { id, name, email, role } }
+  static Future<Map<String, dynamic>> login(
+      String email, String password) async {
     try {
-      final timeout = _getTimeoutForNetwork();
-      
-      // Add query parameter for minimal data (2G optimization)
-      final url = minimal 
-          ? "$baseUrl/vehicles?minimal=true"
-          : "$baseUrl/vehicles";
-      
-      final res = await http.get(
-        Uri.parse(url),
-        headers: {"Content-Type": "application/json"},
-      ).timeout(timeout);
-      
+      final res = await _client
+          .post(
+            Uri.parse('$baseUrl/api/auth/login'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'email': email, 'password': password}),
+          )
+          .timeout(_timeout);
+
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode == 200 && json['token'] != null) {
+        await saveToken(json['token'] as String);
+      }
+      return json;
+    } catch (e) {
+      debugPrint('ApiService.login error: $e');
+      return {'success': false, 'message': e.toString()};
+    }
+  }
+
+  /// POST /api/auth/register
+  static Future<Map<String, dynamic>> register(
+      String name, String email, String password) async {
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('$baseUrl/api/auth/register'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(
+                {'name': name, 'email': email, 'password': password}),
+          )
+          .timeout(_timeout);
+
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode == 201 && json['token'] != null) {
+        await saveToken(json['token'] as String);
+      }
+      return json;
+    } catch (e) {
+      debugPrint('ApiService.register error: $e');
+      return {'success': false, 'message': e.toString()};
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // VEHICLES
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /// GET /api/tracking  → list of VehicleModel
+  ///
+  /// Backend returns:
+  ///   { success: true, count: N, data: [ vehicleDoc, ... ] }
+  ///
+  /// Each vehicleDoc has: _id, name, vehicleReg, type, status, speed,
+  ///   fuel, batteryLevel, heading, latitude, longitude, gpsSignal, isLive,
+  ///   lastUpdate, history { TODAY, WEEK, MONTH }
+  ///
+  /// VehicleModel.fromMap() handles all field aliases (lat/latitude, etc.)
+  static Future<List<VehicleModel>> fetchLiveVehicles() async {
+    try {
+      final res = await _client
+          .get(Uri.parse('$baseUrl/api/tracking'),
+              headers: await _headers())
+          .timeout(_timeout);
+
       if (res.statusCode == 200) {
-        final data = jsonDecode(res.body);
-        
-        // If minimal mode, filter only essential fields
-        if (minimal && data is List) {
-          return data.map((vehicle) => {
-            'id': vehicle['id'],
-            'name': vehicle['name'],
-            'lat': vehicle['lat'],
-            'lng': vehicle['lng'],
-            'status': vehicle['status'],
-            'speed': vehicle['speed'],
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        // Backend wraps in { data: [...] } or returns array directly
+        final rawList = body['data'] ?? body;
+        if (rawList is List) {
+          return rawList.map((e) {
+            final map = Map<String, dynamic>.from(e as Map);
+            // Alias: backend uses 'latitude'/'longitude', model accepts both
+            if (!map.containsKey('lat') && map.containsKey('latitude')) {
+              map['lat'] = map['latitude'];
+            }
+            if (!map.containsKey('lng') && map.containsKey('longitude')) {
+              map['lng'] = map['longitude'];
+            }
+            // Alias: backend uses '_id', model uses 'id'
+            if (!map.containsKey('id') && map.containsKey('_id')) {
+              map['id'] = map['_id'];
+            }
+            return VehicleModel.fromMap(map);
           }).toList();
         }
-        
-        return data;
       }
-      return [];
-    } on TimeoutException {
-      debugPrint("⏱️ Fetch vehicles timeout");
+      debugPrint('fetchLiveVehicles: ${res.statusCode} ${res.body}');
       return [];
     } catch (e) {
-      debugPrint("❌ Fetch vehicles error: $e");
+      debugPrint('ApiService.fetchLiveVehicles error: $e');
       return [];
     }
   }
 
-  // ================= GPS TRACKING =================
-
-  /// Send single GPS update (for 3G/4G/5G/WiFi)
-  static Future<bool> sendGpsUpdate(Map<String, dynamic> data) async {
+  /// GET /api/vehicles/:id
+  static Future<VehicleModel?> fetchVehicleById(String vehicleId) async {
     try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.post(
-        Uri.parse("$baseUrl/tracking/update"),
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode(data),
-      ).timeout(timeout);
-      
+      final res = await _client
+          .get(Uri.parse('$baseUrl/api/vehicles/$vehicleId'),
+              headers: await _headers())
+          .timeout(_timeout);
+
       if (res.statusCode == 200) {
-        debugPrint("✅ GPS update sent successfully");
-        return true;
-      } else {
-        debugPrint("⚠️ GPS update failed: ${res.statusCode}");
-        return false;
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        final map  = Map<String, dynamic>.from(body['data'] ?? body);
+        if (!map.containsKey('lat') && map.containsKey('latitude'))  map['lat'] = map['latitude'];
+        if (!map.containsKey('lng') && map.containsKey('longitude')) map['lng'] = map['longitude'];
+        if (!map.containsKey('id')  && map.containsKey('_id'))       map['id']  = map['_id'];
+        return VehicleModel.fromMap(map);
       }
-    } on TimeoutException {
-      debugPrint("⏱️ GPS update timeout");
-      return false;
+      return null;
     } catch (e) {
-      debugPrint("❌ Send GPS update error: $e");
-      return false;
+      debugPrint('ApiService.fetchVehicleById error: $e');
+      return null;
     }
   }
 
-  /// Send batch GPS updates (for 2G networks)
-  static Future<bool> sendGpsBatch(List<Map<String, dynamic>> batch) async {
-    if (batch.isEmpty) {
-      debugPrint("⚠️ GPS batch is empty");
-      return true;
-    }
-    
+  /// POST /api/vehicles — register a new vehicle
+  ///
+  /// Flutter sends: { name, vehicleReg, type, pocName, pocContact,
+  ///                   latitude, longitude, status, fuel, batteryLevel,
+  ///                   heading, isLive, gpsSignal }
+  static Future<bool> registerVehicle(Map<String, dynamic> vehicleData) async {
     try {
-      // Use longer timeout for 2G batch updates
-      final timeout = timeout2G;
-      
-      debugPrint("📤 Sending GPS batch: ${batch.length} updates");
-      
-      final res = await http.post(
-        Uri.parse("$baseUrl/tracking/batch"),
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          'updates': batch,
-          'timestamp': DateTime.now().toIso8601String(),
-          'networkType': _currentNetworkType,
-        }),
-      ).timeout(timeout);
-      
-      if (res.statusCode == 200) {
-        debugPrint("✅ GPS batch sent successfully");
-        return true;
-      } else {
-        debugPrint("⚠️ GPS batch failed: ${res.statusCode}");
-        return false;
-      }
-    } on TimeoutException {
-      debugPrint("⏱️ GPS batch timeout (2G network slow)");
-      return false;
-    } catch (e) {
-      debugPrint("❌ Send GPS batch error: $e");
-      return false;
-    }
-  }
-
-  // ================= NETWORK DETECTION =================
-
-  /// Get network information (type, latency, quality)
-  static Future<Map<String, dynamic>> getNetworkInfo() async {
-    try {
-      // First, try to get real network info from backend
-      final res = await http.get(
-        Uri.parse("$baseUrl/network/status"),
-        headers: {"Content-Type": "application/json"},
-      ).timeout(const Duration(seconds: 5));
-      
-      if (res.statusCode == 200) {
-        final data = jsonDecode(res.body);
-        _currentNetworkType = data['type'] ?? 'unknown';
-        return data;
-      }
-    } catch (e) {
-      debugPrint("⚠️ Network API unavailable, using fallback detection");
-    }
-    
-    // Fallback: Simulate network detection based on latency test
-    return await _detectNetworkFallback();
-  }
-
-  /// Fallback network detection using ping test
-  static Future<Map<String, dynamic>> _detectNetworkFallback() async {
-    try {
-      // Measure latency by pinging the server
-      final stopwatch = Stopwatch()..start();
-      
-      await http.get(
-        Uri.parse("$baseUrl/health"),
-      ).timeout(const Duration(seconds: 5));
-      
-      stopwatch.stop();
-      final latency = stopwatch.elapsedMilliseconds.toDouble();
-      
-      // Determine network type based on latency
-      String networkType;
-      String quality;
-      
-      if (latency > 800) {
-        networkType = '2g';
-        quality = 'poor';
-      } else if (latency > 500) {
-        networkType = '2g';
-        quality = 'fair';
-      } else if (latency > 300) {
-        networkType = '3g';
-        quality = 'fair';
-      } else if (latency > 150) {
-        networkType = '3g';
-        quality = 'good';
-      } else if (latency > 80) {
-        networkType = '4g';
-        quality = 'good';
-      } else if (latency > 40) {
-        networkType = '4g';
-        quality = 'excellent';
-      } else if (latency > 10) {
-        networkType = '5g';
-        quality = 'excellent';
-      } else {
-        networkType = 'wifi';
-        quality = 'excellent';
-      }
-      
-      _currentNetworkType = networkType;
-      
-      return {
-        'type': networkType,
-        'latency': latency,
-        'quality': quality,
-        'timestamp': DateTime.now().toIso8601String(),
+      // Normalize field names before sending to backend
+      final payload = <String, dynamic>{
+        'name':         vehicleData['vehicleReg'] ?? vehicleData['name'] ?? 'Unknown',
+        'vehicleReg':   vehicleData['vehicleReg'] ?? vehicleData['name'],
+        'type':         vehicleData['type'] ?? 'car',
+        'latitude':     vehicleData['lat']  ?? vehicleData['latitude']  ?? 27.1767,
+        'longitude':    vehicleData['lng']  ?? vehicleData['longitude'] ?? 78.0081,
+        'speed':        vehicleData['speed']        ?? 0,
+        'fuel':         vehicleData['fuel']         ?? 100,
+        'batteryLevel': vehicleData['batteryLevel'] ?? 100,
+        'heading':      vehicleData['heading']      ?? 0,
+        'status':       vehicleData['status']       ?? 'idle',
+        'gpsSignal':    vehicleData['gpsSignal']    ?? false,
+        'isLive':       vehicleData['isLive']       ?? false,
+        // Extra Flutter fields stored as meta (backend ignores unknown fields)
+        'pocName':      vehicleData['pocName'],
+        'pocContact':   vehicleData['pocContact'],
       };
+
+      final res = await _client
+          .post(
+            Uri.parse('$baseUrl/api/vehicles'),
+            headers: await _headers(),
+            body: jsonEncode(payload),
+          )
+          .timeout(_timeout);
+
+      return res.statusCode == 201 || res.statusCode == 200;
     } catch (e) {
-      debugPrint("⚠️ Network detection failed: $e");
-      
-      // Default to 4g if detection fails
-      return {
-        'type': '4g',
-        'latency': 0.0,
-        'quality': 'unknown',
-        'timestamp': DateTime.now().toIso8601String(),
-      };
-    }
-  }
-
-  /// Set network type manually (for testing)
-  static void setNetworkType(String type) {
-    _currentNetworkType = type;
-    debugPrint("📶 Network type set to: $type");
-  }
-
-  /// Get timeout duration based on current network
-  static Duration _getTimeoutForNetwork() {
-    switch (_currentNetworkType) {
-      case '2g':
-        return timeout2G;
-      case '3g':
-        return timeout3G;
-      default:
-        return defaultTimeout;
-    }
-  }
-
-  // ================= ALERTS =================
-
-  /// Fetch all alerts
-  static Future<List<dynamic>> fetchAlerts() async {
-    try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.get(
-        Uri.parse("$baseUrl/alerts"),
-        headers: {"Content-Type": "application/json"},
-      ).timeout(timeout);
-      
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body);
-      }
-      return [];
-    } on TimeoutException {
-      debugPrint("⏱️ Fetch alerts timeout");
-      return [];
-    } catch (e) {
-      debugPrint("❌ Fetch alerts error: $e");
-      return [];
-    }
-  }
-
-  /// Acknowledge an alert
-  static Future<bool> acknowledgeAlert(String id) async {
-    try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.put(
-        Uri.parse("$baseUrl/alerts/$id/acknowledge"),
-        headers: {"Content-Type": "application/json"},
-      ).timeout(timeout);
-      
-      if (res.statusCode == 200) {
-        debugPrint("✅ Alert acknowledged: $id");
-        return true;
-      }
-      return false;
-    } on TimeoutException {
-      debugPrint("⏱️ Acknowledge alert timeout");
-      return false;
-    } catch (e) {
-      debugPrint("❌ Acknowledge alert error: $e");
+      debugPrint('ApiService.registerVehicle error: $e');
       return false;
     }
   }
 
-  /// Mark alert as read
-  static Future<bool> markAlertRead(String id) async {
+  /// PUT /api/vehicles/:id — update vehicle details
+  static Future<bool> updateVehicle(
+      String vehicleId, Map<String, dynamic> data) async {
     try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.put(
-        Uri.parse("$baseUrl/alerts/$id/read"),
-        headers: {"Content-Type": "application/json"},
-      ).timeout(timeout);
-      
+      final res = await _client
+          .put(
+            Uri.parse('$baseUrl/api/vehicles/$vehicleId'),
+            headers: await _headers(),
+            body: jsonEncode(data),
+          )
+          .timeout(_timeout);
       return res.statusCode == 200;
     } catch (e) {
-      debugPrint("❌ Mark alert read error: $e");
+      debugPrint('ApiService.updateVehicle error: $e');
       return false;
     }
   }
 
-  // ================= ANALYTICS =================
-
-  /// Fetch analytics for specific vehicle
-  static Future<Map<String, dynamic>> fetchVehicleAnalytics(String id) async {
+  /// DELETE /api/vehicles/:id
+  static Future<bool> deleteVehicle(String vehicleId) async {
     try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.get(
-        Uri.parse("$baseUrl/vehicles/$id/analytics"),
-        headers: {"Content-Type": "application/json"},
-      ).timeout(timeout);
-      
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body);
-      }
-      return {};
-    } on TimeoutException {
-      debugPrint("⏱️ Fetch vehicle analytics timeout");
-      return {};
-    } catch (e) {
-      debugPrint("❌ Fetch vehicle analytics error: $e");
-      return {};
-    }
-  }
-
-  /// Fetch fleet-wide analytics
-  static Future<Map<String, dynamic>> fetchFleetAnalytics() async {
-    try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.get(
-        Uri.parse("$baseUrl/analytics/fleet"),
-        headers: {"Content-Type": "application/json"},
-      ).timeout(timeout);
-      
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body);
-      }
-      return {};
-    } on TimeoutException {
-      debugPrint("⏱️ Fetch fleet analytics timeout");
-      return {};
-    } catch (e) {
-      debugPrint("❌ Fetch fleet analytics error: $e");
-      return {};
-    }
-  }
-
-  // ================= SYNC & OFFLINE =================
-
-  /// Sync offline data (vehicle registrations, alerts, etc.)
-  static Future<bool> syncOfflineData(List<Map<String, dynamic>> data) async {
-    if (data.isEmpty) return true;
-    
-    try {
-      final res = await http.post(
-        Uri.parse("$baseUrl/sync/offline"),
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          'data': data,
-          'timestamp': DateTime.now().toIso8601String(),
-        }),
-      ).timeout(timeout2G);
-      
-      if (res.statusCode == 200) {
-        debugPrint("✅ Offline data synced: ${data.length} items");
-        return true;
-      }
-      return false;
-    } catch (e) {
-      debugPrint("❌ Sync offline data error: $e");
-      return false;
-    }
-  }
-
-  /// Check server health
-  static Future<bool> checkServerHealth() async {
-    try {
-      final res = await http.get(
-        Uri.parse("$baseUrl/health"),
-      ).timeout(const Duration(seconds: 3));
-      
+      final res = await _client
+          .delete(Uri.parse('$baseUrl/api/vehicles/$vehicleId'),
+              headers: await _headers())
+          .timeout(_timeout);
       return res.statusCode == 200;
     } catch (e) {
-      debugPrint("⚠️ Server health check failed: $e");
+      debugPrint('ApiService.deleteVehicle error: $e');
       return false;
     }
   }
 
-  // ================= USER PROFILE =================
-
-  /// Update user profile
-  static Future<bool> updateUserProfile(Map<String, dynamic> data) async {
+  /// GET /api/vehicles/stats/summary
+  static Future<Map<String, dynamic>> fetchVehicleStats() async {
     try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.put(
-        Uri.parse("$baseUrl/user/profile"),
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode(data),
-      ).timeout(timeout);
-      
+      final res = await _client
+          .get(Uri.parse('$baseUrl/api/vehicles/stats/summary'),
+              headers: await _headers())
+          .timeout(_timeout);
+      if (res.statusCode == 200) {
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        return body['data'] ?? body;
+      }
+      return {};
+    } catch (e) {
+      debugPrint('ApiService.fetchVehicleStats error: $e');
+      return {};
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // ALERTS
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /// GET /api/alerts?limit=50
+  ///
+  /// Backend returns:
+  ///   { success: true, count: N, data: [ alertDoc, ... ] }
+  ///
+  /// Each alertDoc has: _id, vehicleId, vehicleName, vehicleReg,
+  ///   title, message, type, priority, timestamp, isAcknowledged,
+  ///   latitude, longitude, speed
+  static Future<List<AlertModel>> fetchAlerts(
+      {int limit = 50, bool? acknowledged}) async {
+    try {
+      String url = '$baseUrl/api/alerts?limit=$limit';
+      if (acknowledged != null) url += '&acknowledged=$acknowledged';
+
+      final res = await _client
+          .get(Uri.parse(url), headers: await _headers())
+          .timeout(_timeout);
+
+      if (res.statusCode == 200) {
+        final body    = jsonDecode(res.body) as Map<String, dynamic>;
+        final rawList = body['data'] ?? body;
+        if (rawList is List) {
+          return rawList.map((e) {
+            final map = Map<String, dynamic>.from(e as Map);
+            // Alias: backend uses '_id'
+            if (!map.containsKey('id') && map.containsKey('_id')) {
+              map['id'] = map['_id'];
+            }
+            return AlertModel.fromJson(map);
+          }).toList();
+        }
+      }
+      return [];
+    } catch (e) {
+      debugPrint('ApiService.fetchAlerts error: $e');
+      return [];
+    }
+  }
+
+  /// PUT /api/alerts/:id/acknowledge
+  static Future<bool> acknowledgeAlert(String alertId) async {
+    try {
+      final res = await _client
+          .put(
+            Uri.parse('$baseUrl/api/alerts/$alertId/acknowledge'),
+            headers: await _headers(),
+          )
+          .timeout(_timeout);
       return res.statusCode == 200;
     } catch (e) {
-      debugPrint("❌ Update user profile error: $e");
+      debugPrint('ApiService.acknowledgeAlert error: $e');
       return false;
     }
   }
 
-  /// Get user profile
+  /// PUT /api/alerts/acknowledge-all
+  static Future<bool> acknowledgeAllAlerts() async {
+    try {
+      final res = await _client
+          .put(
+            Uri.parse('$baseUrl/api/alerts/acknowledge-all'),
+            headers: await _headers(),
+          )
+          .timeout(_timeout);
+      return res.statusCode == 200;
+    } catch (e) {
+      debugPrint('ApiService.acknowledgeAllAlerts error: $e');
+      return false;
+    }
+  }
+
+  /// GET /api/alerts/unread-count
+  static Future<int> fetchUnreadAlertCount() async {
+    try {
+      final res = await _client
+          .get(Uri.parse('$baseUrl/api/alerts/unread-count'),
+              headers: await _headers())
+          .timeout(_timeout);
+      if (res.statusCode == 200) {
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        return (body['count'] as num?)?.toInt() ?? 0;
+      }
+      return 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // ANALYTICS
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /// GET /api/tracking/:id/history  → { TODAY, WEEK, MONTH }
+  static Future<Map<String, dynamic>> fetchVehicleAnalytics(
+      String vehicleId) async {
+    try {
+      final res = await _client
+          .get(Uri.parse('$baseUrl/api/tracking/$vehicleId/history'),
+              headers: await _headers())
+          .timeout(_timeout);
+      if (res.statusCode == 200) {
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        return body['data'] ?? {};
+      }
+      return {};
+    } catch (e) {
+      debugPrint('ApiService.fetchVehicleAnalytics error: $e');
+      return {};
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // USER PROFILE
+  // ─────────────────────────────────────────────────────────────────────────
+
+  /// GET /api/users/me
   static Future<Map<String, dynamic>> fetchUserProfile() async {
     try {
-      final timeout = _getTimeoutForNetwork();
-      
-      final res = await http.get(
-        Uri.parse("$baseUrl/user/profile"),
-        headers: {"Content-Type": "application/json"},
-      ).timeout(timeout);
-      
+      final res = await _client
+          .get(Uri.parse('$baseUrl/api/users/me'), headers: await _headers())
+          .timeout(_timeout);
       if (res.statusCode == 200) {
-        return jsonDecode(res.body);
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        return body['data'] ?? body;
       }
       return {};
     } catch (e) {
-      debugPrint("❌ Fetch user profile error: $e");
       return {};
     }
   }
 
-  // ================= DEMO DATA (For Testing) =================
+  // ─────────────────────────────────────────────────────────────────────────
+  // HEALTH CHECK
+  // ─────────────────────────────────────────────────────────────────────────
 
-  /// Get demo vehicles (when backend is unavailable)
-  static List<Map<String, dynamic>> getDemoVehicles() {
-    return [
-      {
-        'id': 'V001',
-        'name': 'Truck Alpha',
-        'type': 'truck',
-        'lat': 27.1767,
-        'lng': 78.0081,
-        'status': 'moving',
-        'speed': 65.0,
-        'heading': 90.0,
-        'fuel': 75.0,
-        'batteryLevel': 90,
-        'vehicleReg': 'UP32AB1234',
-        'location': 'Agra Highway',
-        'isLive': true,
-        'lastUpdate': DateTime.now().toIso8601String(),
-      },
-      {
-        'id': 'V002',
-        'name': 'Van Beta',
-        'type': 'car',
-        'lat': 27.1867,
-        'lng': 78.0181,
-        'status': 'idle',
-        'speed': 0.0,
-        'heading': 180.0,
-        'fuel': 45.0,
-        'batteryLevel': 75,
-        'vehicleReg': 'UP32CD5678',
-        'location': 'Parking Lot A',
-        'isLive': false,
-        'lastUpdate': DateTime.now().subtract(Duration(hours: 1)).toIso8601String(),
-      },
-      {
-        'id': 'V003',
-        'name': 'Bike Gamma',
-        'type': 'bike',
-        'lat': 27.1667,
-        'lng': 77.9981,
-        'status': 'moving',
-        'speed': 45.0,
-        'heading': 270.0,
-        'fuel': 90.0,
-        'batteryLevel': 95,
-        'vehicleReg': 'UP32EF9012',
-        'location': 'City Center',
-        'isLive': true,
-        'lastUpdate': DateTime.now().toIso8601String(),
-      },
-    ];
-  }
-
-  /// Get demo alerts (when backend is unavailable)
-  static List<Map<String, dynamic>> getDemoAlerts() {
-    return [
-      {
-        'id': 'A001',
-        'vehicleId': 'V001',
-        'vehicleName': 'Truck Alpha',
-        'vehicleReg': 'UP32AB1234',
-        'title': '🚨 Overspeed Alert',
-        'message': 'Truck Alpha is going 85 km/h (limit: 80 km/h)',
-        'type': 'overspeed',
-        'priority': 'critical',
-        'isRead': false,
-        'isAcknowledged': false,
-        'timestamp': DateTime.now().toIso8601String(),
-        'latitude': 27.1767,
-        'longitude': 78.0081,
-        'speed': 85.0,
-      },
-      {
-        'id': 'A002',
-        'vehicleId': 'V002',
-        'vehicleName': 'Van Beta',
-        'vehicleReg': 'UP32CD5678',
-        'title': '⛽ Low Fuel Warning',
-        'message': 'Van Beta fuel level is 15%',
-        'type': 'lowFuel',
-        'priority': 'medium',
-        'isRead': false,
-        'isAcknowledged': false,
-        'timestamp': DateTime.now().subtract(Duration(minutes: 30)).toIso8601String(),
-        'latitude': 27.1867,
-        'longitude': 78.0181,
-      },
-    ];
+  /// GET /api/health — quick check if server is reachable
+  static Future<bool> checkHealth() async {
+    try {
+      final res = await _client
+          .get(Uri.parse('$baseUrl/api/health'))
+          .timeout(const Duration(seconds: 5));
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
   }
 }
