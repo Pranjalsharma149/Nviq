@@ -1,430 +1,353 @@
 // lib/services/api_service.dart
-//
-// This file is the SINGLE source of truth for all HTTP communication
-// between the Flutter app and the NVIQ Node.js backend (port 5000).
-//
-// ✅ Matches Vehicle model fields: lat/lng, vehicleReg, pocName, pocContact, type, etc.
-// ✅ Matches Alert model fields:   vehicleId, vehicleReg, type, priority, etc.
-// ✅ Auth: JWT stored in SharedPreferences, sent as Bearer token.
-// ✅ SKIP_AUTH=true in .env means backend accepts requests without token in dev.
 
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math' show min;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/vehicle_model.dart';
 import '../models/alert_model.dart';
+import '../config/server_config.dart';
 
 class ApiService {
-  // ── Base URL — change to your server IP when testing on a real device ──────
-  // Emulator:     http://10.0.2.2:5000
-  // Real device:  http://192.168.x.x:5000   (your PC's local IP)
-  // Production:   https://api.yourdomain.com
-  static const String baseUrl = 'http://10.0.2.2:5000';
+  static final ApiService _i = ApiService._();
+  factory ApiService() => _i;
+  ApiService._();
 
-  // ── Shared http client for connection reuse ────────────────────────────────
-  static final http.Client _client = http.Client();
+  static String get baseUrl => ServerConfig.serverUrl;
+  static String get _base   => baseUrl;
 
-  // ── Request timeout ────────────────────────────────────────────────────────
-  static const Duration _timeout = Duration(seconds: 10);
+  static final _timeout = Duration(seconds: ServerConfig.timeoutSeconds);
+  final http.Client _client = http.Client();
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // AUTH HELPERS
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// Returns headers with JWT if stored, otherwise plain JSON headers.
-  /// In dev with SKIP_AUTH=true the backend ignores the token anyway.
-  static Future<Map<String, String>> _headers() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final token = prefs.getString('nviq_token') ?? '';
-      return {
-        'Content-Type': 'application/json',
-        if (token.isNotEmpty) 'Authorization': 'Bearer $token',
-      };
-    } catch (_) {
-      return {'Content-Type': 'application/json'};
-    }
+  // ── Token & Headers ────────────────────────────────────────────────────────
+  Future<Map<String, String>> _headers() async {
+    final p     = await SharedPreferences.getInstance();
+    final token = p.getString('nviq_token') ?? '';
+    return {
+      'Content-Type':                'application/json',
+      'Accept':                      'application/json',
+      'Authorization':               'Bearer $token',
+      'ngrok-skip-browser-warning':  'true',
+    };
   }
 
-  /// Save JWT after login / register.
   static Future<void> saveToken(String token) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('nviq_token', token);
+    final p = await SharedPreferences.getInstance();
+    await p.setString('nviq_token', token);
   }
 
-  /// Clear JWT on logout.
   static Future<void> clearToken() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('nviq_token');
+    final p = await SharedPreferences.getInstance();
+    await p.remove('nviq_token');
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // AUTH
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// POST /api/auth/login
-  /// Returns { success, token, data: { id, name, email, role } }
-  static Future<Map<String, dynamic>> login(
-      String email, String password) async {
-    try {
-      final res = await _client
-          .post(
-            Uri.parse('$baseUrl/api/auth/login'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'email': email, 'password': password}),
-          )
-          .timeout(_timeout);
-
-      final json = jsonDecode(res.body) as Map<String, dynamic>;
-      if (res.statusCode == 200 && json['token'] != null) {
-        await saveToken(json['token'] as String);
-      }
-      return json;
-    } catch (e) {
-      debugPrint('ApiService.login error: $e');
-      return {'success': false, 'message': e.toString()};
-    }
-  }
-
-  /// POST /api/auth/register
-  static Future<Map<String, dynamic>> register(
-      String name, String email, String password) async {
-    try {
-      final res = await _client
-          .post(
-            Uri.parse('$baseUrl/api/auth/register'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(
-                {'name': name, 'email': email, 'password': password}),
-          )
-          .timeout(_timeout);
-
-      final json = jsonDecode(res.body) as Map<String, dynamic>;
-      if (res.statusCode == 201 && json['token'] != null) {
-        await saveToken(json['token'] as String);
-      }
-      return json;
-    } catch (e) {
-      debugPrint('ApiService.register error: $e');
-      return {'success': false, 'message': e.toString()};
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // VEHICLES
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// GET /api/tracking  → list of VehicleModel
-  ///
-  /// Backend returns:
-  ///   { success: true, count: N, data: [ vehicleDoc, ... ] }
-  ///
-  /// Each vehicleDoc has: _id, name, vehicleReg, type, status, speed,
-  ///   fuel, batteryLevel, heading, latitude, longitude, gpsSignal, isLive,
-  ///   lastUpdate, history { TODAY, WEEK, MONTH }
-  ///
-  /// VehicleModel.fromMap() handles all field aliases (lat/latitude, etc.)
-  static Future<List<VehicleModel>> fetchLiveVehicles() async {
-    try {
-      final res = await _client
-          .get(Uri.parse('$baseUrl/api/tracking'),
-              headers: await _headers())
-          .timeout(_timeout);
-
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body) as Map<String, dynamic>;
-        // Backend wraps in { data: [...] } or returns array directly
-        final rawList = body['data'] ?? body;
-        if (rawList is List) {
-          return rawList.map((e) {
-            final map = Map<String, dynamic>.from(e as Map);
-            // Alias: backend uses 'latitude'/'longitude', model accepts both
-            if (!map.containsKey('lat') && map.containsKey('latitude')) {
-              map['lat'] = map['latitude'];
-            }
-            if (!map.containsKey('lng') && map.containsKey('longitude')) {
-              map['lng'] = map['longitude'];
-            }
-            // Alias: backend uses '_id', model uses 'id'
-            if (!map.containsKey('id') && map.containsKey('_id')) {
-              map['id'] = map['_id'];
-            }
-            return VehicleModel.fromMap(map);
-          }).toList();
+  // ── Core request with retry ────────────────────────────────────────────────
+  Future<http.Response> _req(Future<http.Response> Function() fn) async {
+    for (int i = 0; i <= 2; i++) {
+      try {
+        final res = await fn().timeout(_timeout);
+        if (res.statusCode >= 500 && i < 2) {
+          await Future.delayed(Duration(milliseconds: 800 * (i + 1)));
+          continue;
         }
+        return res;
+      } on TimeoutException {
+        if (i == 2) throw const ApiException('Request timed out — check server');
+      } on SocketException {
+        if (i == 2) throw const ApiException('Cannot connect to server');
       }
-      debugPrint('fetchLiveVehicles: ${res.statusCode} ${res.body}');
-      return [];
-    } catch (e) {
-      debugPrint('ApiService.fetchLiveVehicles error: $e');
+    }
+    throw const ApiException('Request failed');
+  }
+
+  Map<String, dynamic> _json(http.Response res) {
+    try {
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (_) {
+      throw ApiException(
+        'Invalid server response',
+        statusCode: res.statusCode,
+      );
+    }
+  }
+
+  // ── Vehicles ───────────────────────────────────────────────────────────────
+  Future<List<VehicleModel>> fetchLiveVehicles() async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.get(
+          Uri.parse('$_base/api/tracking/live'), headers: h));
+
+      // ✅ Debug log — remove after confirming it works
+      debugPrint('fetchLiveVehicles: status=${res.statusCode} '
+          'body=${res.body.substring(0, min(300, res.body.length))}');
+
+      if (res.statusCode == 401) {
+        debugPrint('fetchLiveVehicles: ❌ 401 Not authorized — token missing or expired');
+        return [];
+      }
+
+      final body = _json(res);
+
+      if (body['success'] != true) {
+        debugPrint('fetchLiveVehicles: ❌ success=false message=${body['message']}');
+        return [];
+      }
+
+      final list = body['data'] as List? ?? [];
+      debugPrint('fetchLiveVehicles: ✅ got ${list.length} vehicles');
+
+      return list
+          .whereType<Map<String, dynamic>>()
+          .map((m) {
+            try {
+              return VehicleModel.fromMap(_norm(m));
+            } catch (e) {
+              debugPrint('fetchLiveVehicles: parse error for ${m['id']}: $e');
+              return null;
+            }
+          })
+          .whereType<VehicleModel>()
+          .toList();
+    } catch (e, stack) {
+      debugPrint('fetchLiveVehicles: ❌ $e');
+      debugPrint('fetchLiveVehicles stack: $stack');
       return [];
     }
   }
 
-  /// GET /api/vehicles/:id
-  static Future<VehicleModel?> fetchVehicleById(String vehicleId) async {
+  Future<bool> registerVehicle(Map<String, dynamic> data) async {
     try {
-      final res = await _client
-          .get(Uri.parse('$baseUrl/api/vehicles/$vehicleId'),
-              headers: await _headers())
-          .timeout(_timeout);
+      final h = await _headers();
 
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body) as Map<String, dynamic>;
-        final map  = Map<String, dynamic>.from(body['data'] ?? body);
-        if (!map.containsKey('lat') && map.containsKey('latitude'))  map['lat'] = map['latitude'];
-        if (!map.containsKey('lng') && map.containsKey('longitude')) map['lng'] = map['longitude'];
-        if (!map.containsKey('id')  && map.containsKey('_id'))       map['id']  = map['_id'];
-        return VehicleModel.fromMap(map);
-      }
-      return null;
-    } catch (e) {
-      debugPrint('ApiService.fetchVehicleById error: $e');
-      return null;
-    }
-  }
+      final double? lat = (data['lat'] as num?)?.toDouble();
+      final double? lng = (data['lng'] as num?)?.toDouble();
+      final bool hasRealCoords =
+          lat != null && lng != null && !(lat == 0.0 && lng == 0.0);
 
-  /// POST /api/vehicles — register a new vehicle
-  ///
-  /// Flutter sends: { name, vehicleReg, type, pocName, pocContact,
-  ///                   latitude, longitude, status, fuel, batteryLevel,
-  ///                   heading, isLive, gpsSignal }
-  static Future<bool> registerVehicle(Map<String, dynamic> vehicleData) async {
-    try {
-      // Normalize field names before sending to backend
       final payload = <String, dynamic>{
-        'name':         vehicleData['vehicleReg'] ?? vehicleData['name'] ?? 'Unknown',
-        'vehicleReg':   vehicleData['vehicleReg'] ?? vehicleData['name'],
-        'type':         vehicleData['type'] ?? 'car',
-        'latitude':     vehicleData['lat']  ?? vehicleData['latitude']  ?? 27.1767,
-        'longitude':    vehicleData['lng']  ?? vehicleData['longitude'] ?? 78.0081,
-        'speed':        vehicleData['speed']        ?? 0,
-        'fuel':         vehicleData['fuel']         ?? 100,
-        'batteryLevel': vehicleData['batteryLevel'] ?? 100,
-        'heading':      vehicleData['heading']      ?? 0,
-        'status':       vehicleData['status']       ?? 'idle',
-        'gpsSignal':    vehicleData['gpsSignal']    ?? false,
-        'isLive':       vehicleData['isLive']       ?? false,
-        // Extra Flutter fields stored as meta (backend ignores unknown fields)
-        'pocName':      vehicleData['pocName'],
-        'pocContact':   vehicleData['pocContact'],
+        'name':       data['name']       ?? data['vehicleReg'] ?? 'Vehicle',
+        'vehicleReg': data['vehicleReg'] ?? data['name'],
+        'type':       data['type']       ?? 'car',
+        'pocName':    data['pocName'],
+        'pocContact': data['pocContact'],
+        'fuel':       data['fuel']       ?? 100,
+        'imei':       data['imei'],
       };
 
-      final res = await _client
-          .post(
-            Uri.parse('$baseUrl/api/vehicles'),
-            headers: await _headers(),
-            body: jsonEncode(payload),
-          )
-          .timeout(_timeout);
-
-      return res.statusCode == 201 || res.statusCode == 200;
-    } catch (e) {
-      debugPrint('ApiService.registerVehicle error: $e');
-      return false;
-    }
-  }
-
-  /// PUT /api/vehicles/:id — update vehicle details
-  static Future<bool> updateVehicle(
-      String vehicleId, Map<String, dynamic> data) async {
-    try {
-      final res = await _client
-          .put(
-            Uri.parse('$baseUrl/api/vehicles/$vehicleId'),
-            headers: await _headers(),
-            body: jsonEncode(data),
-          )
-          .timeout(_timeout);
-      return res.statusCode == 200;
-    } catch (e) {
-      debugPrint('ApiService.updateVehicle error: $e');
-      return false;
-    }
-  }
-
-  /// DELETE /api/vehicles/:id
-  static Future<bool> deleteVehicle(String vehicleId) async {
-    try {
-      final res = await _client
-          .delete(Uri.parse('$baseUrl/api/vehicles/$vehicleId'),
-              headers: await _headers())
-          .timeout(_timeout);
-      return res.statusCode == 200;
-    } catch (e) {
-      debugPrint('ApiService.deleteVehicle error: $e');
-      return false;
-    }
-  }
-
-  /// GET /api/vehicles/stats/summary
-  static Future<Map<String, dynamic>> fetchVehicleStats() async {
-    try {
-      final res = await _client
-          .get(Uri.parse('$baseUrl/api/vehicles/stats/summary'),
-              headers: await _headers())
-          .timeout(_timeout);
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body) as Map<String, dynamic>;
-        return body['data'] ?? body;
+      if (hasRealCoords) {
+        payload['latitude']  = lat;
+        payload['longitude'] = lng;
       }
-      return {};
+
+      final res = await _req(() => _client.post(
+        Uri.parse('$_base/api/vehicles'),
+        headers: h,
+        body:    jsonEncode(payload),
+      ));
+      return _json(res)['success'] == true;
     } catch (e) {
-      debugPrint('ApiService.fetchVehicleStats error: $e');
-      return {};
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // ALERTS
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// GET /api/alerts?limit=50
-  ///
-  /// Backend returns:
-  ///   { success: true, count: N, data: [ alertDoc, ... ] }
-  ///
-  /// Each alertDoc has: _id, vehicleId, vehicleName, vehicleReg,
-  ///   title, message, type, priority, timestamp, isAcknowledged,
-  ///   latitude, longitude, speed
-  static Future<List<AlertModel>> fetchAlerts(
-      {int limit = 50, bool? acknowledged}) async {
-    try {
-      String url = '$baseUrl/api/alerts?limit=$limit';
-      if (acknowledged != null) url += '&acknowledged=$acknowledged';
-
-      final res = await _client
-          .get(Uri.parse(url), headers: await _headers())
-          .timeout(_timeout);
-
-      if (res.statusCode == 200) {
-        final body    = jsonDecode(res.body) as Map<String, dynamic>;
-        final rawList = body['data'] ?? body;
-        if (rawList is List) {
-          return rawList.map((e) {
-            final map = Map<String, dynamic>.from(e as Map);
-            // Alias: backend uses '_id'
-            if (!map.containsKey('id') && map.containsKey('_id')) {
-              map['id'] = map['_id'];
-            }
-            return AlertModel.fromJson(map);
-          }).toList();
-        }
-      }
-      return [];
-    } catch (e) {
-      debugPrint('ApiService.fetchAlerts error: $e');
-      return [];
-    }
-  }
-
-  /// PUT /api/alerts/:id/acknowledge
-  static Future<bool> acknowledgeAlert(String alertId) async {
-    try {
-      final res = await _client
-          .put(
-            Uri.parse('$baseUrl/api/alerts/$alertId/acknowledge'),
-            headers: await _headers(),
-          )
-          .timeout(_timeout);
-      return res.statusCode == 200;
-    } catch (e) {
-      debugPrint('ApiService.acknowledgeAlert error: $e');
+      debugPrint('registerVehicle: $e');
       return false;
     }
   }
 
-  /// PUT /api/alerts/acknowledge-all
-  static Future<bool> acknowledgeAllAlerts() async {
+  Future<bool> updateVehicle(String id, Map<String, dynamic> data) async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.put(
+          Uri.parse('$_base/api/vehicles/$id'),
+          headers: h,
+          body:    jsonEncode(data)));
+      return _json(res)['success'] == true;
+    } catch (_) { return false; }
+  }
+
+  Future<bool> deleteVehicle(String id) async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.delete(
+          Uri.parse('$_base/api/vehicles/$id'), headers: h));
+      return _json(res)['success'] == true;
+    } catch (_) { return false; }
+  }
+
+  // ── Alerts ─────────────────────────────────────────────────────────────────
+  Future<List<AlertModel>> fetchAlerts({int limit = 50}) async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.get(
+          Uri.parse('$_base/api/alerts?limit=$limit'), headers: h));
+      final body = _json(res);
+      if (body['success'] != true) return [];
+      return (body['data'] as List? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map(AlertModel.fromJson)
+          .toList();
+    } catch (_) { return []; }
+  }
+
+  Future<bool> acknowledgeAlert(String id) async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.put(
+          Uri.parse('$_base/api/alerts/$id/acknowledge'), headers: h));
+      return _json(res)['success'] == true;
+    } catch (_) { return false; }
+  }
+
+  Future<bool> acknowledgeAllAlerts() async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.put(
+          Uri.parse('$_base/api/alerts/acknowledge-all'), headers: h));
+      return _json(res)['success'] == true;
+    } catch (_) { return false; }
+  }
+
+  Future<int> fetchUnreadAlertCount() async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.get(
+          Uri.parse('$_base/api/alerts/unread-count'), headers: h));
+      return (_json(res)['count'] as num?)?.toInt() ?? 0;
+    } catch (_) { return 0; }
+  }
+
+  // ── Profile ────────────────────────────────────────────────────────────────
+  Future<Map<String, dynamic>> fetchUserProfile({
+    String name = '', String email = '',
+    String phone = '', String location = '',
+  }) async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.get(
+          Uri.parse('$_base/api/auth/me'), headers: h));
+      return res.statusCode == 200
+          ? (_json(res)['data'] as Map<String, dynamic>?) ?? {}
+          : {};
+    } catch (_) { return {}; }
+  }
+
+  Future<Map<String, dynamic>> updateUserProfile({
+    String? name, String? email, String? phone,
+    String? location, String? plan, String? fcmToken,
+  }) async {
+    try {
+      final h = await _headers();
+      final p = <String, dynamic>{};
+      if (name     != null) p['name']     = name;
+      if (email    != null) p['email']    = email;
+      if (phone    != null) p['phone']    = phone;
+      if (location != null) p['location'] = location;
+      if (plan     != null) p['plan']     = plan;
+      if (fcmToken != null) p['fcmToken'] = fcmToken;
+      if (p.isEmpty) return {};
+      final res = await _req(() => _client.put(
+          Uri.parse('$_base/api/auth/me'),
+          headers: h,
+          body:    jsonEncode(p)));
+      return res.statusCode == 200 ? _json(res) : {};
+    } catch (_) { return {}; }
+  }
+
+  Future<bool> checkHealth() async {
     try {
       final res = await _client
-          .put(
-            Uri.parse('$baseUrl/api/alerts/acknowledge-all'),
-            headers: await _headers(),
-          )
-          .timeout(_timeout);
+          .get(Uri.parse('$_base/api/health'), headers: {
+            'ngrok-skip-browser-warning': 'true',
+          })
+          .timeout(const Duration(seconds: 8));
       return res.statusCode == 200;
-    } catch (e) {
-      debugPrint('ApiService.acknowledgeAllAlerts error: $e');
-      return false;
-    }
+    } catch (_) { return false; }
   }
 
-  /// GET /api/alerts/unread-count
-  static Future<int> fetchUnreadAlertCount() async {
-    try {
-      final res = await _client
-          .get(Uri.parse('$baseUrl/api/alerts/unread-count'),
-              headers: await _headers())
-          .timeout(_timeout);
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body) as Map<String, dynamic>;
-        return (body['count'] as num?)?.toInt() ?? 0;
-      }
-      return 0;
-    } catch (e) {
-      return 0;
+  // ── Field normalization ────────────────────────────────────────────────────
+  // Backend sends both lat/lng (best coords) AND latitude/longitude (raw).
+  // We always prefer lat/lng from backend since it already picks the best
+  // available coords (live vs lastKnownLocation fallback).
+  Map<String, dynamic> _norm(Map<String, dynamic> m) {
+    // ✅ Backend already sends best coords as lat/lng
+    // Prefer those, fall back to latitude/longitude
+    final double? lat = ((m['lat'] ?? m['latitude'])  as num?)?.toDouble();
+    final double? lng = ((m['lng'] ?? m['longitude']) as num?)?.toDouble();
+
+    // ✅ Validate — reject zero/invalid coords
+    final bool validCoords = lat != null && lng != null &&
+        !(lat == 0.0 && lng == 0.0) &&
+        lat >= -90  && lat <= 90 &&
+        lng >= -180 && lng <= 180;
+
+    // ── lastKnownLocation subdocument ─────────────────────────────────────
+    final lklRaw = m['lastKnownLocation'];
+    Map<String, dynamic>? lkl;
+    if (lklRaw is Map<String, dynamic>) {
+      final double? lklLat =
+          (lklRaw['latitude']  as num?)?.toDouble() ??
+          (lklRaw['lat']       as num?)?.toDouble();
+      final double? lklLng =
+          (lklRaw['longitude'] as num?)?.toDouble() ??
+          (lklRaw['lng']       as num?)?.toDouble();
+      lkl = {
+        ...lklRaw,
+        'latitude':  lklLat,
+        'longitude': lklLng,
+        'speed':     (lklRaw['speed']    as num?)?.toDouble(),
+        'heading':   (lklRaw['heading']  as num?)?.toDouble(),
+        'altitude':  (lklRaw['altitude'] as num?)?.toDouble(),
+        'voltage':   (lklRaw['voltage']  as num?)?.toDouble(),
+        'odometer':  (lklRaw['odometer'] as num?)?.toDouble(),
+        'address':    lklRaw['address']   as String?,
+        'timestamp':  lklRaw['timestamp'] as String?,
+      };
     }
+
+    return {
+      ...m,
+
+      // ── Core identity ─────────────────────────────────────────────────────
+      'id': (m['id'] ?? m['_id'] ?? m['vehicleId'] ?? '').toString(),
+
+      // ── Best coords — what the map marker uses ────────────────────────────
+      // validCoords=false means device has never moved → use null so map
+      // falls back to lastKnownLocation coords instead of showing 0,0
+      'lat':       validCoords ? lat : null,
+      'lng':       validCoords ? lng : null,
+      'latitude':  validCoords ? lat : null,
+      'longitude': validCoords ? lng : null,
+
+      // ── Driver field aliases ──────────────────────────────────────────────
+      'driverName':  m['driverName']  ?? m['pocName'],
+      'driverPhone': m['driverPhone'] ?? m['pocContact'],
+
+      // ── Timestamp aliases ─────────────────────────────────────────────────
+      'timestamp': m['timestamp'] ?? m['lastUpdate'],
+
+      // ── GPS signal aliases ────────────────────────────────────────────────
+      'gps':       m['gps'] ?? m['gpsSignal'] ?? true,
+      'gpsSignal': m['gps'] ?? m['gpsSignal'] ?? true,
+
+      // ── Offline-state fields ──────────────────────────────────────────────
+      'isOnline':        m['isOnline']       ?? false,
+      'lastOnlineAt':    m['lastOnlineAt'],
+      'offlineDuration': m['offlineDuration'],
+
+      // ── Last known location subdocument ──────────────────────────────────
+      'lastKnownLocation': lkl,
+    };
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // ANALYTICS
-  // ─────────────────────────────────────────────────────────────────────────
+  void initialize() {}
+  void dispose() => _client.close();
+}
 
-  /// GET /api/tracking/:id/history  → { TODAY, WEEK, MONTH }
-  static Future<Map<String, dynamic>> fetchVehicleAnalytics(
-      String vehicleId) async {
-    try {
-      final res = await _client
-          .get(Uri.parse('$baseUrl/api/tracking/$vehicleId/history'),
-              headers: await _headers())
-          .timeout(_timeout);
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body) as Map<String, dynamic>;
-        return body['data'] ?? {};
-      }
-      return {};
-    } catch (e) {
-      debugPrint('ApiService.fetchVehicleAnalytics error: $e');
-      return {};
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // USER PROFILE
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// GET /api/users/me
-  static Future<Map<String, dynamic>> fetchUserProfile() async {
-    try {
-      final res = await _client
-          .get(Uri.parse('$baseUrl/api/users/me'), headers: await _headers())
-          .timeout(_timeout);
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body) as Map<String, dynamic>;
-        return body['data'] ?? body;
-      }
-      return {};
-    } catch (e) {
-      return {};
-    }
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // HEALTH CHECK
-  // ─────────────────────────────────────────────────────────────────────────
-
-  /// GET /api/health — quick check if server is reachable
-  static Future<bool> checkHealth() async {
-    try {
-      final res = await _client
-          .get(Uri.parse('$baseUrl/api/health'))
-          .timeout(const Duration(seconds: 5));
-      return res.statusCode == 200;
-    } catch (_) {
-      return false;
-    }
-  }
+class ApiException implements Exception {
+  final String message;
+  final int?   statusCode;
+  const ApiException(this.message, {this.statusCode});
+  @override String toString() => message;
 }

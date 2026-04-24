@@ -1,1067 +1,831 @@
-import 'dart:io';
+// lib/screens/dashboard_screen.dart
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:provider/provider.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 
 import '../providers/fleet_provider.dart';
 import '../models/vehicle_model.dart';
+import '../services/export_service.dart';
+import '../services/location_service.dart';
 import 'vehicle_list_screen.dart';
-import 'live_tracking_screen.dart';
 import 'profile_screen.dart';
 import 'settings_screen.dart';
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Vehicle Type Definition — 8 types with icons & accent colors
-// ─────────────────────────────────────────────────────────────────────────────
-
-class VehicleTypeOption {
-  final String label;
-  final String value;
-  final IconData icon;
-  final Color color;
-
-  const VehicleTypeOption({
-    required this.label,
-    required this.value,
-    required this.icon,
-    required this.color,
-  });
-}
-
-const List<VehicleTypeOption> kVehicleTypes = [
-  VehicleTypeOption(
-    label: 'Car',
-    value: 'car',
-    icon: Icons.directions_car_rounded,
-    color: Color(0xff3b82f6),
-  ),
-  VehicleTypeOption(
-    label: 'Truck',
-    value: 'truck',
-    icon: Icons.local_shipping_rounded,
-    color: Color(0xfff59e0b),
-  ),
-  VehicleTypeOption(
-    label: 'Bike',
-    value: 'bike',
-    icon: Icons.two_wheeler_rounded,
-    color: Color(0xff10b981),
-  ),
-  VehicleTypeOption(
-    label: 'Auto',
-    value: 'auto',
-    icon: Icons.electric_rickshaw_rounded,
-    color: Color(0xffa855f7),
-  ),
-  VehicleTypeOption(
-    label: 'Bus',
-    value: 'bus',
-    icon: Icons.directions_bus_rounded,
-    color: Color(0xffef4444),
-  ),
-  VehicleTypeOption(
-    label: 'Van',
-    value: 'van',
-    icon: Icons.airport_shuttle_rounded,
-    color: Color(0xff06b6d4),
-  ),
-  VehicleTypeOption(
-    label: 'Ambulance',
-    value: 'ambulance',
-    icon: Icons.emergency_rounded,
-    color: Color(0xffff4d4d),
-  ),
-  VehicleTypeOption(
-    label: 'Tractor',
-    value: 'tractor',
-    icon: Icons.agriculture_rounded,
-    color: Color(0xff84cc16),
-  ),
-];
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helper — resolve icon & color from vehicle type string
-// ─────────────────────────────────────────────────────────────────────────────
-
-IconData vehicleIcon(String type) {
-  return kVehicleTypes
-      .firstWhere(
-        (v) => v.value == type.toLowerCase(),
-        orElse: () => kVehicleTypes.first,
-      )
-      .icon;
-}
-
-Color vehicleColor(String type) {
-  return kVehicleTypes
-      .firstWhere(
-        (v) => v.value == type.toLowerCase(),
-        orElse: () => kVehicleTypes.first,
-      )
-      .color;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// DashboardScreen
-// ─────────────────────────────────────────────────────────────────────────────
-
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
-
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
-  // ── Theme ──────────────────────────────────────────────────────────────────
-  static const Color bgColor       = Color(0xff08080c);
-  static const Color cardColor     = Color(0xff12121e);
-  static const Color accentBlue    = Color(0xff3b82f6);
-  static const Color statusGreen   = Color(0xff10b981);
-  static const Color gradientStart = Color(0xff1e3a8a);
-  static const Color gradientEnd   = Color(0xff3b82f6);
+  static const _bg     = Color(0xff08080c);
+  static const _card   = Color(0xff12121e);
+  static const _blue   = Color(0xff3b82f6);
+  static const _green  = Color(0xff10b981);
+  static const _orange = Color(0xfff59e0b);
+  static const _red    = Color(0xffef4444);
 
-  // ── Export ─────────────────────────────────────────────────────────────────
-  Future<void> _exportWeeklyReport() async {
+  bool _exporting = false;
+
+  Future<void> _export(FleetProvider fleet) async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
     try {
-      final fleet = Provider.of<FleetProvider>(context, listen: false);
-
-      String csv = 'NVIQ Fleet Tracking Report\n\n';
-      csv += 'Summary,Date,Trips,Distance(km),Avg Speed(km/h)\n';
-      csv +=
-          'Today,${DateTime.now().toString().split(' ')[0]},${fleet.totalTrips},'
-          '${fleet.totalDistance.toStringAsFixed(1)},${fleet.avgSpeed.toStringAsFixed(1)}\n\n';
-
-      csv += '\nVehicle Status:\n';
-      csv += 'Vehicle No,Driver/POC,Contact,Type,Status,Speed,Fuel,Location\n';
-
-      for (final v in fleet.vehicles) {
-        csv +=
-            '${v.vehicleReg ?? "N/A"},'
-            '${v.pocName ?? "N/A"},'
-            '${v.pocContact ?? "N/A"},'
-            '${v.type},'
-            '${v.status},'
-            '${v.speed.toStringAsFixed(0)} km/h,'
-            '${v.fuel.toStringAsFixed(0)}%,'
-            '${v.location ?? "Unknown"}\n';
-      }
-
-      csv += '\nTotal Vehicles: ${fleet.totalVehicles}\n';
-      csv += 'Live Vehicles: ${fleet.liveVehicles}\n';
-      csv += 'Alerts: ${fleet.alertCount}\n';
-
-      final dir  = await getTemporaryDirectory();
-      final path =
-          '${dir.path}/NVIQ_Fleet_Report_${DateTime.now().millisecondsSinceEpoch}.csv';
-      final file = File(path);
-      await file.writeAsString(csv);
-
-      await Share.shareXFiles([XFile(path)], text: 'NVIQ Fleet Report');
+      await ExportService().exportVehiclesToCSV(fleet.vehicles);
+      if (!mounted) return;
+      _snack('Fleet data exported ✅', _green);
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Export failed: $e')),
-        );
-      }
+      if (!mounted) return;
+      _snack('Export failed: $e', Colors.redAccent);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
     }
   }
 
-  // ── Add Vehicle Sheet ───────────────────────────────────────────────────────
-  void _showAddVehicleSheet() {
-    final vehicleNumberCtrl = TextEditingController();
-    final pocNameCtrl       = TextEditingController();
-    final pocContactCtrl    = TextEditingController();
-    String selectedType     = 'car';
-    bool   isSubmitting     = false;
-
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModal) {
-          final selectedOption = kVehicleTypes.firstWhere(
-            (v) => v.value == selectedType,
-            orElse: () => kVehicleTypes.first,
-          );
-
-          return Container(
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
-              left: 20,
-              right: 20,
-              top: 20,
-            ),
-            decoration: BoxDecoration(
-              color: cardColor,
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
-              border: Border.all(color: Colors.white.withOpacity(0.05)),
-            ),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // ── Handle ──────────────────────────────────────────────
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.white10,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 24),
-
-                  // ── Title ───────────────────────────────────────────────
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [gradientStart, gradientEnd],
-                          ),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: const Icon(Icons.add_circle, color: Colors.white, size: 26),
-                      ),
-                      const SizedBox(width: 14),
-                      Text(
-                        'Register Vehicle',
-                        style: GoogleFonts.poppins(
-                          color: Colors.white,
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-
-                  // ── Field 1: Vehicle Number ─────────────────────────────
-                  _buildPopupTextField(
-                    'Vehicle Number (e.g. DL01AB1234)',
-                    vehicleNumberCtrl,
-                    Icons.pin_rounded,
-                  ),
-                  const SizedBox(height: 14),
-
-                  // ── Field 2: POC / Driver Name ──────────────────────────
-                  _buildPopupTextField(
-                    'Driver / POC Name',
-                    pocNameCtrl,
-                    Icons.person_rounded,
-                  ),
-                  const SizedBox(height: 14),
-
-                  // ── Field 3: POC Contact ────────────────────────────────
-                  _buildPopupTextField(
-                    'Driver / POC Contact Number',
-                    pocContactCtrl,
-                    Icons.phone_rounded,
-                    keyboardType: TextInputType.phone,
-                  ),
-                  const SizedBox(height: 14),
-
-                  // ── Vehicle Type Grid ───────────────────────────────────
-                  Text(
-                    'Vehicle Type',
-                    style: GoogleFonts.poppins(
-                      color: Colors.white60,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  GridView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 4,
-                      mainAxisSpacing: 10,
-                      crossAxisSpacing: 10,
-                      childAspectRatio: 0.9,
-                    ),
-                    itemCount: kVehicleTypes.length,
-                    itemBuilder: (_, i) {
-                      final opt     = kVehicleTypes[i];
-                      final isSelected = opt.value == selectedType;
-                      return GestureDetector(
-                        onTap: () => setModal(() => selectedType = opt.value),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 200),
-                          decoration: BoxDecoration(
-                            color: isSelected
-                                ? opt.color.withOpacity(0.18)
-                                : bgColor,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: isSelected
-                                  ? opt.color
-                                  : Colors.white.withOpacity(0.07),
-                              width: isSelected ? 1.5 : 1,
-                            ),
-                          ),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                opt.icon,
-                                color: isSelected ? opt.color : Colors.white38,
-                                size: 26,
-                              ),
-                              const SizedBox(height: 5),
-                              Text(
-                                opt.label,
-                                style: GoogleFonts.poppins(
-                                  color: isSelected ? opt.color : Colors.white38,
-                                  fontSize: 10,
-                                  fontWeight: isSelected
-                                      ? FontWeight.w600
-                                      : FontWeight.normal,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Icon(selectedOption.icon, color: selectedOption.color, size: 16),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${selectedOption.label} selected',
-                        style: GoogleFonts.poppins(
-                          color: selectedOption.color,
-                          fontSize: 11,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-
-                  // ── Submit Button ───────────────────────────────────────
-                  SizedBox(
-                    width: double.infinity,
-                    height: 54,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: accentBlue,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                      ),
-                      onPressed: isSubmitting
-                          ? null
-                          : () async {
-                              final vNum = vehicleNumberCtrl.text.trim();
-                              final poc  = pocNameCtrl.text.trim();
-
-                              if (vNum.isEmpty || poc.isEmpty) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text(
-                                        'Vehicle number and driver name are required.'),
-                                  ),
-                                );
-                                return;
-                              }
-
-                              setModal(() => isSubmitting = true);
-
-                              try {
-                                final vehicle = VehicleModel(
-                                  id: 'vehicle_${DateTime.now().millisecondsSinceEpoch}',
-                                  // name kept as vehicle number for display
-                                  name: vNum,
-                                  type: selectedType,
-                                  lat: 27.1767,
-                                  lng: 78.0081,
-                                  speed: 0,
-                                  fuel: 100.0,
-                                  heading: 0.0,
-                                  status: 'idle',
-                                  lastUpdate: DateTime.now(),
-                                  vehicleReg: vNum,
-                                  pocName: poc,
-                                  pocContact: pocContactCtrl.text.trim(),
-                                  location: 'Awaiting GPS…',
-                                  isLive: false,
-                                );
-
-                                final success = await Provider.of<FleetProvider>(
-                                        context,
-                                        listen: false)
-                                    .addVehicle(vehicle);
-
-                                if (context.mounted) {
-                                  Navigator.pop(context);
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text(success
-                                          ? '✅ $vNum added to fleet'
-                                          : '⚠️ Saved locally'),
-                                      backgroundColor: success
-                                          ? statusGreen
-                                          : Colors.orange,
-                                      behavior: SnackBarBehavior.floating,
-                                    ),
-                                  );
-                                }
-                              } catch (e) {
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text('Error: $e'),
-                                      backgroundColor: Colors.red,
-                                    ),
-                                  );
-                                }
-                              } finally {
-                                if (context.mounted) {
-                                  setModal(() => isSubmitting = false);
-                                }
-                              }
-                            },
-                      child: isSubmitting
-                          ? const SizedBox(
-                              width: 24,
-                              height: 24,
-                              child: CircularProgressIndicator(
-                                color: Colors.white,
-                                strokeWidth: 2,
-                              ),
-                            )
-                          : Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                const Icon(Icons.add, color: Colors.white),
-                                const SizedBox(width: 8),
-                                Text(
-                                  'Add to Fleet',
-                                  style: GoogleFonts.poppins(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ],
-                            ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
+  void _snack(String msg, Color color) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(msg, style: GoogleFonts.poppins()),
+      backgroundColor: color,
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    ));
   }
 
-  // ── Build ───────────────────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: bgColor,
-      body: Consumer<FleetProvider>(
-        builder: (context, fleet, _) {
-          return SafeArea(
-            child: SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _buildHeader(),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
-                    child: _buildQuickStats(fleet),
+      backgroundColor: _bg,
+      body: SafeArea(
+        child: Consumer<FleetProvider>(
+          builder: (_, fleet, __) => RefreshIndicator(
+            color: _blue,
+            backgroundColor: _card,
+            onRefresh: () => fleet.refreshVehicles(force: true),
+            child: CustomScrollView(
+              slivers: [
+                _appBar(fleet),
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 100),
+                  sliver: SliverList(
+                    delegate: SliverChildListDelegate([
+                      const SizedBox(height: 20),
+                      _statGrid(fleet),
+                      const SizedBox(height: 24),
+
+                      // ── Offline vehicles warning banner ──────────────────
+                      // Shows only when some vehicles have been offline 1h+
+                      if (fleet.longOfflineVehicles.isNotEmpty) ...[
+                        _offlineBanner(fleet),
+                        const SizedBox(height: 24),
+                      ],
+
+                      _analyticsRow(fleet),
+                      const SizedBox(height: 24),
+                      _quickActions(fleet),
+                      const SizedBox(height: 24),
+                      _recentAlerts(fleet),
+                    ]),
                   ),
-                  const SizedBox(height: 20),
-                  _buildSectionHeader(
-                    title: 'Live Analytics',
-                    trailing: GestureDetector(
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                            builder: (_) => const VehicleListScreen()),
-                      ),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: accentBlue.withOpacity(0.1),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              '${fleet.totalVehicles}',
-                              style: GoogleFonts.poppins(
-                                  color: accentBlue,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold),
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              'View All',
-                              style: GoogleFonts.poppins(
-                                  color: accentBlue,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  _buildLiveVehicleCarousel(fleet),
-                  const SizedBox(height: 20),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
-                    child: SizedBox(
-                      width: double.infinity,
-                      height: 54,
-                      child: ElevatedButton.icon(
-                        onPressed: _showAddVehicleSheet,
-                        icon: const Icon(Icons.add, color: Colors.white),
-                        label: Text(
-                          'Add New Vehicle',
-                          style: GoogleFonts.poppins(
-                              fontWeight: FontWeight.w600, color: Colors.white),
-                        ),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: accentBlue,
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(16)),
-                          elevation: 4,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 25),
-                  _buildAnalyticsSummary(fleet),
-                  const SizedBox(height: 40),
-                ],
-              ),
+                ),
+              ],
             ),
-          );
-        },
-      ),
-    );
-  }
-
-  // ── Widgets ─────────────────────────────────────────────────────────────────
-
-  Widget _buildHeader() {
-    return Padding(
-      padding: const EdgeInsets.all(20),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          IconButton(
-            onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const ProfileScreen())),
-            icon: const Icon(Icons.person_outline, color: Colors.white70),
           ),
-          Column(
-            children: [
-              Text(
-                'FLEET MANAGER',
-                style: GoogleFonts.poppins(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold),
-              ),
-              Consumer<FleetProvider>(
-                builder: (_, fleet, __) => Text(
-                  '${fleet.liveVehicles} of ${fleet.totalVehicles} online',
-                  style:
-                      GoogleFonts.poppins(color: statusGreen, fontSize: 10),
-                ),
-              ),
-            ],
+        ),
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () => Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const _AddVehicleScreen()),
+        ),
+        backgroundColor: _blue,
+        icon: const Icon(Icons.add_rounded, color: Colors.white),
+        label: Text('Add Vehicle',
+            style: GoogleFonts.poppins(
+                color: Colors.white, fontWeight: FontWeight.bold)),
+      ),
+    );
+  }
+
+  // ── App Bar ────────────────────────────────────────────────────────────────
+  SliverAppBar _appBar(FleetProvider fleet) => SliverAppBar(
+    backgroundColor: _bg,
+    floating: true,
+    snap: true,
+    elevation: 0,
+    titleSpacing: 0,
+    leading: GestureDetector(
+      onTap: () => Navigator.push(
+          context, MaterialPageRoute(builder: (_) => const ProfileScreen())),
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Container(
+          decoration: BoxDecoration(
+            color: _blue.withOpacity(0.12),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: _blue.withOpacity(0.2)),
           ),
-          IconButton(
-            onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SettingsScreen())),
-            icon: const Icon(Icons.settings_outlined, color: Colors.white70),
+          child: const Icon(Icons.person_rounded, color: _blue, size: 20),
+        ),
+      ),
+    ),
+    title: Row(children: [
+      Container(
+        padding: const EdgeInsets.all(7),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+              colors: [Color(0xff1d4ed8), Color(0xff3b82f6)]),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: const Icon(Icons.location_on_rounded, color: Colors.white, size: 18),
+      ),
+      const SizedBox(width: 10),
+      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('NVIQ Fleet', style: GoogleFonts.poppins(
+            color: Colors.white, fontWeight: FontWeight.bold, fontSize: 17)),
+        Row(children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 300),
+            width: 5, height: 5,
+            decoration: BoxDecoration(
+              color: fleet.isSocketConnected ? _green : Colors.orange,
+              shape: BoxShape.circle,
+            ),
           ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSectionHeader({required String title, Widget? trailing}) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 4,
-                height: 20,
-                decoration: BoxDecoration(
-                  color: accentBlue,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Text(
-                title,
-                style: GoogleFonts.poppins(
-                    color: Colors.white,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w600),
-              ),
-            ],
+          const SizedBox(width: 4),
+          Text(
+            fleet.isSocketConnected ? 'Live' : 'Connecting...',
+            style: GoogleFonts.poppins(
+                color: fleet.isSocketConnected ? _green : Colors.orange,
+                fontSize: 9),
           ),
-          if (trailing != null) trailing,
-        ],
+        ]),
+      ]),
+    ]),
+    actions: [
+      IconButton(
+        icon: _exporting
+            ? const SizedBox(
+                width: 18, height: 18,
+                child: CircularProgressIndicator(
+                    color: Colors.white54, strokeWidth: 2))
+            : const Icon(Icons.download_rounded, color: Colors.white54),
+        tooltip: 'Export CSV',
+        onPressed: _exporting
+            ? null
+            : () => _export(
+                Provider.of<FleetProvider>(context, listen: false)),
       ),
-    );
-  }
-
-  Widget _buildQuickStats(FleetProvider fleet) {
-    return Row(
-      children: [
-        Expanded(
-            child: _buildStatCard(
-                'Total', '${fleet.totalVehicles}', Icons.directions_car, accentBlue)),
-        const SizedBox(width: 12),
-        Expanded(
-            child: _buildStatCard(
-                'Live', '${fleet.liveVehicles}', Icons.circle, statusGreen)),
-        const SizedBox(width: 12),
-        Expanded(
-            child: _buildStatCard(
-                'Alerts',
-                '${fleet.alertCount}',
-                Icons.notifications_active,
-                fleet.criticalAlertCount > 0 ? Colors.red : Colors.orange)),
-      ],
-    );
-  }
-
-  Widget _buildStatCard(
-      String label, String value, IconData icon, Color color) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: cardColor,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: color.withOpacity(0.2)),
+      IconButton(
+        icon: const Icon(Icons.settings_rounded, color: Colors.white54),
+        tooltip: 'Settings',
+        onPressed: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const SettingsScreen())),
       ),
-      child: Column(
-        children: [
-          Icon(icon, color: color, size: 24),
-          const SizedBox(height: 8),
-          Text(value,
-              style: GoogleFonts.poppins(
-                  color: Colors.white,
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold)),
-          Text(label,
-              style: GoogleFonts.poppins(color: Colors.white54, fontSize: 11)),
-        ],
-      ),
-    );
-  }
+      const SizedBox(width: 4),
+    ],
+  );
 
-  Widget _buildLiveVehicleCarousel(FleetProvider fleet) {
-    if (fleet.vehicles.isEmpty) {
-      return SizedBox(
-        height: 240,
-        child: Center(
+  // ── Stat Grid ──────────────────────────────────────────────────────────────
+  // "Online" uses backend isOnline (device.online === 1 from IOP GPS),
+  // not the old 5-minute client-side timer.
+  Widget _statGrid(FleetProvider fleet) {
+    final items = [
+      _S('Total',   '${fleet.totalVehicles}',    Icons.directions_car_rounded, _blue),
+      _S('Online',  '${fleet.onlineVehicles}',   Icons.sensors_rounded,        _green),
+      _S('Moving',  '${fleet.movingVehicles}',   Icons.speed_rounded,          _orange),
+      _S('Alerts',  '${fleet.unreadAlertCount}', Icons.notifications_active_rounded,
+          fleet.criticalAlertCount > 0 ? _red : Colors.amber),
+    ];
+    return GridView.count(
+      crossAxisCount: 2, shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      crossAxisSpacing: 12, mainAxisSpacing: 12,
+      childAspectRatio: 1.55,
+      children: items.asMap().entries.map((e) {
+        final s = e.value;
+        return Container(
+          decoration: BoxDecoration(
+            color: _card, borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: s.color.withOpacity(0.18)),
+          ),
+          padding: const EdgeInsets.all(16),
           child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Icon(Icons.directions_car, color: Colors.white24, size: 48),
-              const SizedBox(height: 10),
-              Text('No vehicles added yet',
-                  style: GoogleFonts.poppins(color: Colors.white24)),
-              const SizedBox(height: 6),
-              Text("Tap 'Add New Vehicle' to get started",
-                  style:
-                      GoogleFonts.poppins(color: Colors.white24, fontSize: 12)),
+              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                      color: s.color.withOpacity(0.14),
+                      borderRadius: BorderRadius.circular(10)),
+                  child: Icon(s.icon, color: s.color, size: 18),
+                ),
+                Text(s.value, style: GoogleFonts.poppins(
+                    color: s.color, fontSize: 30, fontWeight: FontWeight.bold)),
+              ]),
+              Text(s.label,
+                  style: GoogleFonts.poppins(color: Colors.white54, fontSize: 12)),
             ],
+          ),
+        ).animate()
+            .fadeIn(delay: (e.key * 80).ms)
+            .slideY(begin: 0.08, end: 0, duration: 280.ms);
+      }).toList(),
+    );
+  }
+
+  // ── Offline Banner ─────────────────────────────────────────────────────────
+  // Appears only when fleet.longOfflineVehicles is non-empty.
+  // Shows each offline vehicle's reg, last known location, and offline duration.
+  Widget _offlineBanner(FleetProvider fleet) {
+    final offline = fleet.longOfflineVehicles;
+    return Container(
+      decoration: BoxDecoration(
+        color: _red.withOpacity(0.08),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: _red.withOpacity(0.3)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        // Header
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+          child: Row(children: [
+            const Icon(Icons.wifi_off_rounded, color: _red, size: 16),
+            const SizedBox(width: 8),
+            Text('${offline.length} vehicle${offline.length > 1 ? 's' : ''} offline',
+                style: GoogleFonts.poppins(
+                    color: _red, fontSize: 13, fontWeight: FontWeight.w600)),
+          ]),
+        ),
+        const Divider(color: Colors.white10, height: 1),
+        // Per-vehicle rows
+        ...offline.map((v) => Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+          child: Row(children: [
+            Icon(v.vehicleIcon, color: Colors.white38, size: 16),
+            const SizedBox(width: 10),
+            Expanded(child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(v.displayName, style: GoogleFonts.poppins(
+                    color: Colors.white70, fontSize: 12,
+                    fontWeight: FontWeight.w600)),
+                Text(v.formattedLocation, style: GoogleFonts.poppins(
+                    color: Colors.white38, fontSize: 10),
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+              ],
+            )),
+            // Offline duration badge
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                  color: _red.withOpacity(0.15),
+                  borderRadius: BorderRadius.circular(8)),
+              child: Text(v.offlineLabel,
+                  style: GoogleFonts.poppins(color: _red, fontSize: 9)),
+            ),
+          ]),
+        )),
+      ]),
+    ).animate().fadeIn(duration: 300.ms);
+  }
+
+  // ── Analytics Row ──────────────────────────────────────────────────────────
+  Widget _analyticsRow(FleetProvider fleet) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text("Today's Activity", style: GoogleFonts.poppins(
+          color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 12),
+      Row(children: [
+        _analyticsCard('Avg Speed',
+            '${fleet.avgSpeed.toStringAsFixed(0)} km/h',
+            Icons.speed_rounded, _blue),
+        const SizedBox(width: 12),
+        _analyticsCard('Distance',
+            '${fleet.totalDistance.toStringAsFixed(1)} km',
+            Icons.route_rounded, _green),
+        const SizedBox(width: 12),
+        _analyticsCard('Trips', '${fleet.totalTrips}',
+            Icons.trip_origin_rounded, Colors.purple),
+      ]),
+    ],
+  );
+
+  Widget _analyticsCard(
+          String label, String value, IconData icon, Color color) =>
+      Expanded(
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 10),
+          decoration: BoxDecoration(
+            color: _card, borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: color.withOpacity(0.15)),
+          ),
+          child: Column(children: [
+            Icon(icon, color: color, size: 22),
+            const SizedBox(height: 6),
+            Text(value, style: GoogleFonts.poppins(
+                color: Colors.white, fontSize: 13,
+                fontWeight: FontWeight.bold)),
+            Text(label, style: GoogleFonts.poppins(
+                color: Colors.white38, fontSize: 9)),
+          ]),
+        ),
+      );
+
+  // ── Quick Actions ──────────────────────────────────────────────────────────
+  Widget _quickActions(FleetProvider fleet) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text('Quick Actions', style: GoogleFonts.poppins(
+          color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 12),
+      Row(children: [
+        _actionBtn('Fleet List', Icons.list_alt_rounded, Colors.teal, () =>
+            Navigator.push(context,
+                MaterialPageRoute(builder: (_) => const VehicleListScreen()))),
+        const SizedBox(width: 12),
+        _actionBtn('Add Vehicle', Icons.add_circle_rounded, _blue, () =>
+            Navigator.push(context,
+                MaterialPageRoute(builder: (_) => const _AddVehicleScreen()))),
+      ]),
+    ],
+  );
+
+  Widget _actionBtn(
+          String label, IconData icon, Color color, VoidCallback onTap) =>
+      Expanded(
+        child: GestureDetector(
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            decoration: BoxDecoration(
+              color: color.withOpacity(0.1),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: color.withOpacity(0.3)),
+            ),
+            child: Column(children: [
+              Icon(icon, color: color, size: 26),
+              const SizedBox(height: 6),
+              Text(label, style: GoogleFonts.poppins(
+                  color: color, fontSize: 11,
+                  fontWeight: FontWeight.w600)),
+            ]),
           ),
         ),
       );
-    }
 
-    return SizedBox(
-      height: 250,
-      child: ListView.builder(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 20),
-        itemCount: fleet.vehicles.length,
-        itemBuilder: (_, i) {
-          final v       = fleet.vehicles[i];
-          final vColor  = vehicleColor(v.type);
-          final vIcon   = vehicleIcon(v.type);
-
-          return GestureDetector(
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => LiveTrackingScreen(
-                  selectedVehicleId: v.id,
-                  vehicles: fleet.vehicles,
-                ),
-              ),
-            ),
-            child: Container(
-              width: 270,
-              margin: const EdgeInsets.only(right: 16),
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                color: cardColor,
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(
-                  color: v.isLive
-                      ? vColor.withOpacity(0.45)
-                      : Colors.white10,
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // ── Top Row: icon + badge ──────────────────────────────
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      // Vehicle type icon in colored circle
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: vColor.withOpacity(0.15),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                              color: vColor.withOpacity(0.3)),
-                        ),
-                        child: Icon(vIcon, color: vColor, size: 26),
-                      ),
-                      // Live badge
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 9, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: v.isLive
-                              ? statusGreen.withOpacity(0.2)
-                              : Colors.white.withOpacity(0.07),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.circle,
-                              color: v.isLive ? statusGreen : Colors.white24,
-                              size: 7,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              v.isLive ? 'LIVE' : 'OFFLINE',
-                              style: TextStyle(
-                                color:
-                                    v.isLive ? statusGreen : Colors.white24,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 10,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-
-                  const Spacer(),
-
-                  // ── Vehicle Number ─────────────────────────────────────
-                  Text(
-                    v.vehicleReg ?? 'Unknown',
-                    style: GoogleFonts.poppins(
-                      color: Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 0.5,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 1,
-                  ),
-
-                  // ── Driver name ────────────────────────────────────────
-                  Row(
-                    children: [
-                      Icon(Icons.person_rounded,
-                          color: vColor, size: 13),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          v.pocName ?? 'No Driver Assigned',
-                          style: GoogleFonts.poppins(
-                              color: vColor, fontSize: 12),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                  ),
-
-                  // ── Contact ────────────────────────────────────────────
-                  if ((v.pocContact ?? '').isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.phone_rounded,
-                              color: Colors.white30, size: 12),
-                          const SizedBox(width: 4),
-                          Text(
-                            v.pocContact!,
-                            style: GoogleFonts.poppins(
-                                color: Colors.white30, fontSize: 11),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                  const SizedBox(height: 10),
-
-                  // ── Speed + Location ───────────────────────────────────
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _buildMetric(
-                          'Speed',
-                          v.isLive
-                              ? '${v.speed.toStringAsFixed(0)} km/h'
-                              : '0 km/h',
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: _buildMetric(
-                          'Loc',
-                          v.isLive
-                              ? (v.location ?? 'N/A')
-                              : 'Offline',
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _buildAnalyticsSummary(FleetProvider fleet) {
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Fleet Summary',
+  // ── Recent Alerts ──────────────────────────────────────────────────────────
+  Widget _recentAlerts(FleetProvider fleet) {
+    final recent = fleet.alerts.take(5).toList();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        Text('Recent Alerts', style: GoogleFonts.poppins(
+            color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+        if (fleet.unreadAlertCount > 0)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+                color: Colors.red.withOpacity(0.15),
+                borderRadius: BorderRadius.circular(10)),
+            child: Text('${fleet.unreadAlertCount} unread',
                 style: GoogleFonts.poppins(
-                    color: Colors.white,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w600),
-              ),
-              GestureDetector(
-                onTap: _exportWeeklyReport,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 14, vertical: 8),
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                        colors: [gradientStart, gradientEnd]),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.download, color: Colors.white, size: 16),
-                      const SizedBox(width: 6),
-                      Text(
-                        'EXPORT',
-                        style: GoogleFonts.poppins(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
+                    color: Colors.redAccent, fontSize: 10)),
           ),
-        ),
-        const SizedBox(height: 20),
+      ]),
+      const SizedBox(height: 12),
+      if (recent.isEmpty)
         Container(
-          margin: const EdgeInsets.symmetric(horizontal: 20),
           padding: const EdgeInsets.all(24),
           decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [gradientStart, gradientEnd],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
+              color: _card, borderRadius: BorderRadius.circular(16)),
+          child: Center(
+            child: Column(children: [
+              const Icon(Icons.check_circle_outline_rounded,
+                  color: Colors.white24, size: 36),
+              const SizedBox(height: 8),
+              Text('All clear — no alerts',
+                  style: GoogleFonts.poppins(
+                      color: Colors.white38, fontSize: 13)),
+            ]),
+          ),
+        )
+      else
+        ...recent.map((a) => Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: _card, borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: a.priorityColor.withOpacity(0.25)),
+          ),
+          child: Row(children: [
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                  color: a.priorityColor.withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(8)),
+              child: Icon(a.theme.icon, color: a.priorityColor, size: 16),
             ),
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-                color: Colors.white.withOpacity(0.2), width: 1.5),
-            boxShadow: [
-              BoxShadow(
-                color: gradientEnd.withOpacity(0.3),
-                blurRadius: 20,
-                offset: const Offset(0, 8),
-              ),
-            ],
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.2),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Icon(Icons.analytics,
-                              color: Colors.white, size: 28),
-                        ),
-                        const SizedBox(width: 12),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              DateTime.now().toString().split(' ')[0],
-                              style: GoogleFonts.poppins(
-                                  color: Colors.white70, fontSize: 12),
-                            ),
-                            Text(
-                              'TODAY',
-                              style: GoogleFonts.poppins(
-                                  color: Colors.white,
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-                    Text(
-                      '${fleet.totalTrips} trips',
-                      style: GoogleFonts.poppins(
-                          color: Colors.white70, fontSize: 14),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${fleet.totalDistance.toStringAsFixed(1)} km',
-                      style: GoogleFonts.poppins(
-                          color: Colors.white,
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold),
-                    ),
-                  ],
-                ),
-              ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(a.title, style: GoogleFonts.poppins(
+                    color: Colors.white, fontSize: 13,
+                    fontWeight: FontWeight.w600),
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+                Text('${a.vehicleReg} · ${a.timeAgo}',
+                    style: GoogleFonts.poppins(
+                        color: Colors.white38, fontSize: 10)),
+              ]),
+            ),
+            if (!a.isRead)
               Container(
-                padding: const EdgeInsets.all(16),
+                width: 8, height: 8,
                 decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.1),
-                  shape: BoxShape.circle,
-                  border:
-                      Border.all(color: Colors.white.withOpacity(0.2)),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      fleet.avgSpeed.toStringAsFixed(1),
-                      style: GoogleFonts.poppins(
-                          color: Colors.white,
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold),
-                    ),
-                    Text(
-                      'km/h',
-                      style: GoogleFonts.poppins(
-                          color: Colors.white70, fontSize: 11),
-                    ),
-                  ],
-                ),
+                    color: a.priorityColor, shape: BoxShape.circle),
               ),
-            ],
-          ),
-        ),
-      ],
-    );
+          ]),
+        )),
+    ]);
+  }
+}
+
+class _S {
+  final String label, value;
+  final IconData icon;
+  final Color color;
+  const _S(this.label, this.value, this.icon, this.color);
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ADD VEHICLE SCREEN
+// ══════════════════════════════════════════════════════════════════════════════
+class _AddVehicleScreen extends StatefulWidget {
+  const _AddVehicleScreen();
+  @override
+  State<_AddVehicleScreen> createState() => _AddVehicleScreenState();
+}
+
+class _AddVehicleScreenState extends State<_AddVehicleScreen> {
+  static const _bg    = Color(0xff08080c);
+  static const _card  = Color(0xff0f0f1a);
+  static const _blue  = Color(0xff3b82f6);
+  static const _green = Color(0xff10b981);
+
+  final _formKey = GlobalKey<FormState>();
+  final _name    = TextEditingController();
+  final _reg     = TextEditingController();
+  final _imei    = TextEditingController();
+  final _poc     = TextEditingController();
+  final _phone   = TextEditingController();
+
+  String _type   = 'car';
+  bool   _saving = false;
+
+  final _types = [
+    'car','truck','bike','auto','bus','van','ambulance','tractor'
+  ];
+  final _icons = <String, IconData>{
+    'car':       Icons.directions_car_rounded,
+    'truck':     Icons.local_shipping_rounded,
+    'bike':      Icons.two_wheeler_rounded,
+    'auto':      Icons.electric_rickshaw_rounded,
+    'bus':       Icons.directions_bus_rounded,
+    'van':       Icons.airport_shuttle_rounded,
+    'ambulance': Icons.local_hospital_rounded,
+    'tractor':   Icons.agriculture_rounded,
+  };
+
+  @override
+  void dispose() {
+    _name.dispose(); _reg.dispose(); _imei.dispose();
+    _poc.dispose();  _phone.dispose();
+    super.dispose();
   }
 
-  Widget _buildPopupTextField(
-    String hint,
-    TextEditingController controller,
-    IconData icon, {
-    TextInputType keyboardType = TextInputType.text,
-  }) {
-    return TextField(
-      controller: controller,
-      keyboardType: keyboardType,
-      style: const TextStyle(color: Colors.white),
-      decoration: InputDecoration(
-        prefixIcon: Icon(icon, color: accentBlue, size: 20),
-        hintText: hint,
-        hintStyle: const TextStyle(color: Colors.white24),
-        filled: true,
-        fillColor: bgColor,
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: BorderSide.none,
+  Future<void> _save() async {
+    if (!_formKey.currentState!.validate()) return;
+    setState(() => _saving = true);
+    try {
+      final fleet = Provider.of<FleetProvider>(context, listen: false);
+      final pos   = await LocationService().getCurrentPosition();
+
+      final vehicle = VehicleModel(
+        id:         DateTime.now().millisecondsSinceEpoch.toString(),
+        name:       _name.text.trim(),
+        type:       VehicleType.values.firstWhere(
+            (e) => e.name == _type, orElse: () => VehicleType.car),
+        lat:        pos.lat,
+        lng:        pos.lng,
+        speed:      0,
+        fuel:       100,
+        heading:    0,
+        status:     VehicleStatus.idle,
+        lastUpdate: DateTime.now(),
+        vehicleReg: _reg.text.trim().toUpperCase(),
+        pocName:    _poc.text.trim().isEmpty ? null : _poc.text.trim(),
+        pocContact: _phone.text.trim().isEmpty ? null : _phone.text.trim(),
+        isLive:     false,
+        gpsSignal:  false,
+        // ✅ New vehicle starts offline — backend flips this when the GPS
+        // tracker connects and sends its first ping over TCP
+        isOnline:   false,
+      );
+
+      final ok = await fleet.registerVehicleWithImei(
+        vehicle: vehicle,
+        imei:    _imei.text.trim(),
+      );
+
+      if (!mounted) return;
+      Navigator.pop(context);
+
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Row(children: [
+          const Icon(Icons.check_circle_rounded, color: Colors.white),
+          const SizedBox(width: 10),
+          Expanded(child: Text(
+            ok
+                ? '${vehicle.name} added! Appears on map when GPS connects.'
+                : '${vehicle.name} saved locally.',
+            style: GoogleFonts.poppins(),
+          )),
+        ]),
+        backgroundColor: ok ? _green : Colors.orange,
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 5),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Failed: $e', style: GoogleFonts.poppins()),
+        backgroundColor: Colors.redAccent,
+        behavior: SnackBarBehavior.floating,
+      ));
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _card,
+      appBar: AppBar(
+        backgroundColor: _card,
+        elevation: 0,
+        leading: IconButton(
+          icon: const Icon(Icons.close_rounded, color: Colors.white54),
+          onPressed: () => Navigator.pop(context),
+        ),
+        title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Add Vehicle', style: GoogleFonts.poppins(
+              color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
+          Text('Fill details to enable GPS tracking',
+              style: GoogleFonts.poppins(color: Colors.white38, fontSize: 11)),
+        ]),
+      ),
+      body: Form(
+        key: _formKey,
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            // IMEI info banner
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xff1e3a5f),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: _blue.withOpacity(0.3)),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const Icon(Icons.gps_fixed_rounded, color: _blue, size: 20),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('How IMEI connects your car',
+                        style: GoogleFonts.poppins(
+                            color: Colors.white, fontSize: 12,
+                            fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Enter the 15-digit IMEI from your PT06 device label. '
+                      'This permanently links the tracker to this vehicle. '
+                      'Live location appears on the map automatically.',
+                      style: GoogleFonts.poppins(
+                          color: Colors.white60, fontSize: 11, height: 1.5),
+                    ),
+                  ]),
+                ),
+              ]),
+            ),
+
+            const SizedBox(height: 20),
+
+            _lbl('Vehicle Name *'),
+            _field(ctrl: _name, hint: 'e.g. My Swift Dzire',
+                icon: Icons.directions_car_rounded,
+                validator: (v) => v!.trim().isEmpty ? 'Required' : null),
+
+            const SizedBox(height: 16),
+
+            _lbl('Number Plate *'),
+            _field(ctrl: _reg, hint: 'UP80AB1234',
+                icon: Icons.pin_rounded,
+                caps: TextCapitalization.characters,
+                validator: (v) => v!.trim().isEmpty ? 'Required' : null),
+
+            const SizedBox(height: 16),
+
+            _lbl('GPS Device IMEI * (15 digits)'),
+            TextFormField(
+              controller: _imei,
+              keyboardType: TextInputType.number,
+              inputFormatters: [
+                FilteringTextInputFormatter.digitsOnly,
+                LengthLimitingTextInputFormatter(15),
+              ],
+              style: GoogleFonts.poppins(
+                  color: Colors.white, fontSize: 16, letterSpacing: 2),
+              decoration: InputDecoration(
+                prefixIcon: const Icon(Icons.gps_fixed_rounded,
+                    color: _green, size: 20),
+                hintText: '356218606576971',
+                hintStyle: const TextStyle(
+                    color: Colors.white12, letterSpacing: 2),
+                suffixIcon: StatefulBuilder(
+                  builder: (_, __) => Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: Center(
+                      widthFactor: 1,
+                      child: Text('${_imei.text.length}/15',
+                          style: TextStyle(
+                              color: _imei.text.length == 15
+                                  ? _green
+                                  : Colors.white30,
+                              fontSize: 11)),
+                    ),
+                  ),
+                ),
+                filled: true, fillColor: _bg,
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide:
+                        BorderSide(color: _green.withOpacity(0.5))),
+                enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide:
+                        BorderSide(color: _green.withOpacity(0.4))),
+                focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(color: _green, width: 2)),
+                contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16, vertical: 16),
+              ),
+              onChanged: (_) => setState(() {}),
+              validator: (v) {
+                if (v == null || v.trim().isEmpty)
+                  return 'IMEI required for GPS tracking';
+                if (v.trim().length != 15) return 'Must be exactly 15 digits';
+                return null;
+              },
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 6, left: 4),
+              child: Text(
+                  '📍 Find on PT06 sticker, or send *#06# to device SIM',
+                  style: GoogleFonts.poppins(
+                      color: Colors.white38, fontSize: 10)),
+            ),
+
+            const SizedBox(height: 16),
+
+            _lbl('Vehicle Type'),
+            SizedBox(
+              height: 44,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: _types.map((t) => GestureDetector(
+                  onTap: () => setState(() => _type = t),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 200),
+                    margin: const EdgeInsets.only(right: 8),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: _type == t ? _blue : _bg,
+                      borderRadius: BorderRadius.circular(22),
+                      border: Border.all(
+                          color: _type == t ? _blue : Colors.white12),
+                    ),
+                    child: Row(children: [
+                      Icon(_icons[t] ?? Icons.directions_car_rounded,
+                          color: _type == t
+                              ? Colors.white
+                              : Colors.white38,
+                          size: 14),
+                      const SizedBox(width: 6),
+                      Text(t[0].toUpperCase() + t.substring(1),
+                          style: GoogleFonts.poppins(
+                              color: _type == t
+                                  ? Colors.white
+                                  : Colors.white38,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600)),
+                    ]),
+                  ),
+                )).toList(),
+              ),
+            ),
+
+            const SizedBox(height: 16),
+            _lbl('Driver / POC Name'),
+            _field(ctrl: _poc, hint: 'Ramesh Kumar',
+                icon: Icons.person_rounded),
+
+            const SizedBox(height: 16),
+            _lbl('Driver / POC Phone'),
+            _field(ctrl: _phone, hint: '+91 9876543210',
+                icon: Icons.phone_rounded,
+                type: TextInputType.phone),
+
+            const SizedBox(height: 32),
+
+            SizedBox(
+              width: double.infinity, height: 58,
+              child: ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _blue,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(18)),
+                  elevation: 0,
+                ),
+                onPressed: _saving ? null : _save,
+                child: _saving
+                    ? const SizedBox(
+                        width: 22, height: 22,
+                        child: CircularProgressIndicator(
+                            color: Colors.white, strokeWidth: 2))
+                    : Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Icon(Icons.gps_fixed_rounded,
+                              color: Colors.white, size: 18),
+                          const SizedBox(width: 8),
+                          Text('Register & Enable Tracking',
+                              style: GoogleFonts.poppins(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 15)),
+                        ]),
+              ),
+            ),
+            const SizedBox(height: 20),
+          ],
         ),
       ),
     );
   }
 
-  Widget _buildMetric(String label, String value) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(label,
-            style: const TextStyle(color: Colors.white24, fontSize: 10)),
-        Text(
-          value,
-          style: const TextStyle(
-              color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
+  Widget _lbl(String t) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: Text(t, style: GoogleFonts.poppins(
+        color: Colors.white60, fontSize: 12, fontWeight: FontWeight.w500)),
+  );
+
+  Widget _field({
+    required TextEditingController ctrl,
+    required String hint,
+    required IconData icon,
+    TextInputType? type,
+    TextCapitalization caps = TextCapitalization.words,
+    String? Function(String?)? validator,
+  }) =>
+      TextFormField(
+        controller: ctrl,
+        keyboardType: type,
+        textCapitalization: caps,
+        style: GoogleFonts.poppins(color: Colors.white),
+        decoration: InputDecoration(
+          prefixIcon: Icon(icon, color: _blue, size: 20),
+          hintText: hint,
+          hintStyle:
+              const TextStyle(color: Colors.white38, fontSize: 13),
+          filled: true, fillColor: _bg,
+          border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide.none),
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
         ),
-      ],
-    );
-  }
+        validator: validator,
+      );
 }

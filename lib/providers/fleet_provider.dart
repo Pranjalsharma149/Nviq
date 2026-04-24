@@ -1,530 +1,445 @@
 // lib/providers/fleet_provider.dart
-//
-// COMPLETE FleetProvider — wired to real backend.
-// Merges the best of both versions you shared, adds socket integration,
-// and fixes all known bugs (type casts, concurrent modification, etc.)
 
 import 'dart:async';
-import 'package:flutter/material.dart';
-
+import 'package:flutter/foundation.dart';
 import '../models/vehicle_model.dart';
 import '../models/alert_model.dart';
 import '../services/api_service.dart';
 import '../services/socket_service.dart';
+import '../services/alert_engine_service.dart'; // ✅ NEW
 
 class FleetProvider extends ChangeNotifier {
-  // ── Alert dedup window ─────────────────────────────────────────────────────
-  static const Duration _dedupWindow = Duration(minutes: 5);
+  final Map<String, VehicleModel> _vehicles = {};
+  final Map<String, AlertModel>   _alerts   = {};
 
-  // ═══════════════════════════════════════════════════════
-  // VEHICLE STATE
-  // ═══════════════════════════════════════════════════════
-  List<VehicleModel> _vehicles = [];
-  List<VehicleModel> get vehicles => List.unmodifiable(_vehicles);
-
-  String? _selectedVehicleId;
-  String? get selectedVehicleId => _selectedVehicleId;
-
-  VehicleModel? get selectedVehicle {
-    if (_vehicles.isEmpty) return null;
-    if (_selectedVehicleId != null) {
-      try {
-        return _vehicles.firstWhere((v) => v.id == _selectedVehicleId);
-      } catch (_) {}
-    }
-    return _vehicles.first;
-  }
-
-  // ═══════════════════════════════════════════════════════
-  // ALERT STATE
-  // ═══════════════════════════════════════════════════════
-  List<AlertModel> _alerts = [];
-  List<AlertModel> get alerts => List.unmodifiable(_alerts);
-  List<AlertModel> get unreadAlerts => _alerts.where((a) => !a.isRead).toList();
-  int get alertCount => unreadAlerts.length;
-  int get criticalAlertCount =>
-      _alerts.where((a) => !a.isRead && a.priority == AlertPriority.critical).length;
-
-  // ═══════════════════════════════════════════════════════
-  // CONNECTION STATE
-  // ═══════════════════════════════════════════════════════
-  bool _socketConnected = false;
-  bool get socketConnected => _socketConnected;
-
-  // ═══════════════════════════════════════════════════════
-  // ANALYTICS
-  // ═══════════════════════════════════════════════════════
-  Map<String, dynamic> _analytics = {};
-  Map<String, dynamic> get analytics => Map.unmodifiable(_analytics);
-
-  int    get totalVehicles  => _vehicles.length;
-  int    get liveVehicles   => _vehicles.where((v) => v.isLive).length;
-  int    get movingVehicles => _vehicles.where((v) => v.status == 'moving').length;
-  int    get idleVehicles   => _vehicles.where((v) => v.status == 'idle').length;
-  double get avgSpeed {
-    final moving = _vehicles.where((v) => v.speed > 0);
-    if (moving.isEmpty) return 0.0;
-    return moving.map((v) => v.speed).reduce((a, b) => a + b) / moving.length;
-  }
-  double get totalDistance =>
-      (_analytics['totalDistance'] as num?)?.toDouble() ?? 0.0;
-  int get totalTrips =>
-      (_analytics['totalTrips'] as num?)?.toInt() ?? 0;
-
-  // ═══════════════════════════════════════════════════════
-  // SETTINGS STATE
-  // ═══════════════════════════════════════════════════════
-  bool     _notificationsEnabled = true;
-  bool     _autoRefreshEnabled   = true;
-  bool     _darkModeEnabled      = true;
-  Duration _refreshInterval      = const Duration(seconds: 10);
-
-  bool     get notificationsEnabled => _notificationsEnabled;
-  bool     get autoRefreshEnabled   => _autoRefreshEnabled;
-  bool     get darkModeEnabled      => _darkModeEnabled;
-  Duration get refreshInterval      => _refreshInterval;
-
-  void setNotificationsEnabled(bool v) {
-    _notificationsEnabled = v; notifyListeners();
-  }
-  void setDarkModeEnabled(bool v) {
-    _darkModeEnabled = v; notifyListeners();
-  }
-  void setAutoRefreshEnabled(bool v) {
-    _autoRefreshEnabled = v;
-    v ? startAutoRefresh() : stopAutoRefresh();
-    notifyListeners();
-  }
-  void setRefreshInterval(Duration d) {
-    _refreshInterval = d;
-    if (_autoRefreshEnabled) { stopAutoRefresh(); startAutoRefresh(); }
-    notifyListeners();
-  }
-
-  // ═══════════════════════════════════════════════════════
-  // USER STATE
-  // ═══════════════════════════════════════════════════════
-  String _userName     = 'Admin';
-  String _userEmail    = 'admin@nviqlogistics.com';
-  String _userLocation = 'India';
-  String _userPlan     = 'Free Plan';
-
-  String get userName     => _userName;
-  String get userEmail    => _userEmail;
-  String get userLocation => _userLocation;
-  String get userPlan     => _userPlan;
-
-  void updateUserProfile({String? name, String? email,
-      String? location, String? plan}) {
-    if (name     != null) _userName     = name;
-    if (email    != null) _userEmail    = email;
-    if (location != null) _userLocation = location;
-    if (plan     != null) _userPlan     = plan;
-    notifyListeners();
-  }
-
-  // ═══════════════════════════════════════════════════════
-  // INTERNAL STATE
-  // ═══════════════════════════════════════════════════════
-  Timer? _refreshTimer;
-  Timer? _alertMonitorTimer;
-  bool   _isLoading = false;
-  bool   get isLoading => _isLoading;
+  bool    _loading         = false;
+  bool    _alertsLoading   = false;
   String? _error;
-  String? get error => _error;
+  String? _alertError;
+  bool    _socketConnected = false;
+  Timer?  _refreshTimer;
+  String? _selectedVehicleId;
+  void Function(Map<String, dynamic>)? _liveTrackingHandler;
 
-  // ═══════════════════════════════════════════════════════
-  // CONSTRUCTOR
-  // ═══════════════════════════════════════════════════════
-  FleetProvider() {
-    _initializeProvider();
+  // ✅ NEW — real-time alert detection engine
+  final AlertService _alertEngine = AlertService();
+
+  // ── Vehicle getters ────────────────────────────────────────────────────────
+  List<VehicleModel> get vehicles      => _vehicles.values.toList();
+  int                get totalVehicles => _vehicles.length;
+
+  int get onlineVehicles  => _vehicles.values.where((v) => v.isOnline).length;
+  int get offlineVehicles => _vehicles.values.where((v) => !v.isOnline).length;
+  int get liveVehicles    => _vehicles.values.where((v) => v.isLive).length;
+  int get movingVehicles  => _vehicles.values.where((v) => v.status == VehicleStatus.moving).length;
+  int get idleVehicles    => _vehicles.values.where((v) => v.status == VehicleStatus.idle).length;
+
+  List<VehicleModel> get longOfflineVehicles => _vehicles.values
+      .where((v) => !v.isOnline && v.lastOnlineAt != null &&
+          DateTime.now().difference(v.lastOnlineAt!).inHours >= 1)
+      .toList();
+
+  VehicleModel? get selectedVehicle =>
+      _selectedVehicleId != null ? _vehicles[_selectedVehicleId] : null;
+
+  double get avgSpeed {
+    final moving = _vehicles.values.where((v) => v.speed > 0).toList();
+    if (moving.isEmpty) return 0;
+    return moving.fold(0.0, (s, v) => s + v.speed) / moving.length;
   }
 
-  Future<void> _initializeProvider() async {
-    _isLoading = true;
+  int    get totalTrips    => movingVehicles;
+  double get totalDistance =>
+      _vehicles.values.where((v) => v.speed > 5).fold(0.0, (s, _) => s + 12.0);
+
+  // ── Alert getters ──────────────────────────────────────────────────────────
+  bool    get alertsLoading       => _alertsLoading;
+  String? get alertError          => _alertError;
+  int     get totalAlertCount     => _alerts.length;
+  int     get alertCount          => totalAlertCount;
+  int     get unreadAlertCount    => _alerts.values.where((a) => !a.isRead).length;
+  int     get criticalAlertCount  =>
+      _alerts.values.where((a) => a.priority == AlertPriority.critical && !a.isRead).length;
+  int     get criticalUnreadCount => criticalAlertCount;
+  bool    get isSocketConnected   => _socketConnected;
+  bool    get isLoading           => _loading;
+  String? get error               => _error;
+
+  List<AlertModel> get alerts =>
+      _alerts.values.toList()..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+
+  List<AlertModel> alertsByPriority(AlertPriority? priority) {
+    final list = priority == null
+        ? _alerts.values.toList()
+        : _alerts.values.where((a) => a.priority == priority).toList();
+    return list..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+  }
+
+  Map<AlertPriority, int> get alertCountsByPriority => {
+    for (final p in AlertPriority.values)
+      p: _alerts.values.where((a) => a.priority == p).length,
+  };
+
+  // ── Init ───────────────────────────────────────────────────────────────────
+  FleetProvider() { _init(); }
+
+  Future<void> _init() async {
+    _loading = true;
     notifyListeners();
-
     try {
-      // 1. Fetch initial data from REST
-      await refreshVehicles();
-      await refreshAlerts();
-      _calculateAnalytics();
+      await fetchInitialData();
 
-      // 2. Connect Socket.IO for real-time updates
+      // ✅ NEW — init alert engine BEFORE socket so it catches every event
+      _alertEngine.init((AlertModel alert) {
+        addAlert(alert);
+      });
+
       _setupSocket();
-
-      // 3. Start REST auto-refresh as fallback
-      if (_autoRefreshEnabled) startAutoRefresh();
-
-      // 4. Start local alert monitor (overspeed, low fuel, battery)
-      _startAlertMonitor();
-
-      _error = null;
+      _startAutoRefresh();
     } catch (e) {
-      _error = e.toString();
-      debugPrint('FleetProvider init error: $e');
-    } finally {
-      _isLoading = false;
+      _error = 'Init failed: $e';
+    }
+    _loading = false;
+    notifyListeners();
+  }
+
+  // ── Data ───────────────────────────────────────────────────────────────────
+  Future<void> fetchInitialData() async {
+    try {
+      final vehicles = await ApiService().fetchLiveVehicles();
+      final alerts   = await ApiService().fetchAlerts();
+      _vehicles.clear();
+      for (final v in vehicles) _vehicles[v.id] = v;
+      _alerts.clear();
+      for (final a in alerts)   _alerts[a.id]   = a;
+      notifyListeners();
+    } catch (e) {
+      _error = 'Failed to load: $e';
       notifyListeners();
     }
   }
 
-  // ═══════════════════════════════════════════════════════
-  // SOCKET.IO SETUP
-  // ═══════════════════════════════════════════════════════
+  Future<void> refreshVehicles({required bool force}) async {
+    try {
+      final vehicles = await ApiService().fetchLiveVehicles();
+      for (final v in vehicles) {
+        final existing = _vehicles[v.id];
+        _vehicles[v.id] = (existing != null && v.lastKnownLocation == null)
+            ? v.copyWith(lastKnownLocation: existing.lastKnownLocation)
+            : v;
+      }
+      notifyListeners();
+    } catch (e) {
+      debugPrint('refreshVehicles: $e');
+    }
+  }
+
+  Future<List<AlertModel>> refreshAlerts() async {
+    _alertsLoading = true; _alertError = null; notifyListeners();
+    try {
+      final alerts = await ApiService().fetchAlerts();
+      for (final a in alerts) _alerts[a.id] = a;
+      _alertsLoading = false; notifyListeners();
+      return alerts;
+    } catch (e) {
+      _alertsLoading = false;
+      _alertError    = 'Failed to load alerts';
+      notifyListeners();
+      return [];
+    }
+  }
+
+  // ── Socket ─────────────────────────────────────────────────────────────────
   void _setupSocket() {
     final socket = SocketService();
 
-    // Connection status
-    socket.onConnectionChange = (connected) {
+    socket.onConnectionChange = (connected, _) {
       _socketConnected = connected;
       notifyListeners();
     };
 
-    // Full vehicle list on fresh connect
     socket.onInitialData = (vehicles) {
-      final localOnly = _vehicles
-          .where((v) => !vehicles.any((lv) => lv.id == v.id))
-          .toList();
-      _vehicles = [...localOnly, ...vehicles];
-      _calculateAnalytics();
+      for (final v in vehicles) _vehicles[v.id] = v;
       notifyListeners();
     };
 
-    // Real-time position / status update
-    // Server sends vehicleId = IMEI or MongoDB _id
-    // We try to match by id first, then by vehicleReg (which = IMEI)
     socket.onVehicleMovement = (data) {
-      final vehicleId = data['vehicleId']?.toString() ?? '';
-      if (vehicleId.isEmpty) return;
+      // Forward to live tracking screen (map updates)
+      _liveTrackingHandler?.call(data);
 
-      // Find matching vehicle
-      int idx = _vehicles.indexWhere((v) => v.id == vehicleId);
-      if (idx == -1) {
-        // Try matching by vehicleReg (IMEI from TCP server)
-        idx = _vehicles.indexWhere((v) => v.vehicleReg == vehicleId);
+      final event = data['_socketEvent']?.toString();
+      final id    = data['id']?.toString() ?? data['vehicleId']?.toString() ?? '';
+      if (id.isEmpty) return;
+
+      // ── Handle CRUD socket events ────────────────────────────────────────
+      if (event == 'removed') {
+        _alertEngine.clearVehicle(id); // ✅ NEW — clean up alert state
+        _vehicles.remove(id);
+        notifyListeners();
+        return;
       }
 
-      if (idx != -1) {
-        _vehicles[idx] = SocketService.applyMovementUpdate(
-            _vehicles[idx], data);
-      } else {
-        // Unknown IMEI — auto-stub vehicle so it appears on map
-        final lat = (data['lat'] as num?)?.toDouble() ??
-                    (data['latitude'] as num?)?.toDouble() ?? 0.0;
-        final lng = (data['lng'] as num?)?.toDouble() ??
-                    (data['longitude'] as num?)?.toDouble() ?? 0.0;
-        if (lat != 0 && lng != 0) {
-          _vehicles.add(VehicleModel(
-            id:         vehicleId,
-            name:       'Device $vehicleId',
-            type:       'car',
-            lat:        lat,
-            lng:        lng,
-            speed:      (data['speed']   as num?)?.toDouble() ?? 0,
-            fuel:       100,
-            heading:    (data['heading'] as num?)?.toDouble() ?? 0,
-            status:     data['status']?.toString() ?? 'moving',
-            lastUpdate: DateTime.now(),
-            vehicleReg: vehicleId,
-            isLive:     true,
-          ));
-        }
+      if (event == 'added' || (!_vehicles.containsKey(id) && data['name'] != null)) {
+        try {
+          final v = VehicleModel.fromMap(_norm(data));
+          if (v.id.isNotEmpty) { _vehicles[v.id] = v; notifyListeners(); }
+        } catch (_) {}
+        return;
       }
 
-      _calculateAnalytics();
+      final existing = _vehicles[id];
+      if (existing == null) return;
+
+      final newIsOnline = data['isOnline'] is bool
+          ? data['isOnline'] as bool
+          : existing.isOnline;
+
+      final updated = existing.copyWith(
+        lat:        _d(data['lat'],     existing.lat),
+        lng:        _d(data['lng'],     existing.lng),
+        speed:      _d(data['speed'],   existing.speed),
+        heading:    _d(data['heading'], existing.heading),
+        gpsSignal:  data['gpsSignal'] is bool
+            ? data['gpsSignal'] as bool
+            : existing.gpsSignal,
+        isLive:     data['isLive'] is bool
+            ? data['isLive'] as bool
+            : true,
+        isOnline:   newIsOnline,
+        lastUpdate: DateTime.now(),
+        status:     _parseStatus(data['status']) ?? existing.status,
+      );
+
+      _vehicles[id] = updated;
+
+      // ✅ NEW — run real-time alert detection on every GPS tick
+      _alertEngine.processMovement(data, updated);
+
       notifyListeners();
     };
 
-    // New alert from server
+    // ✅ Backend-generated alerts (geofenceExit, powerCut, lowBattery, etc.)
+    // come through socket.onNewAlert — wire them through alert engine
+    // so they get the same cooldown protection before reaching the UI.
     socket.onNewAlert = (alert) {
-      addAlert(alert);
+      _alertEngine.processBackendAlert(alert); // ✅ NEW — cooldown protected
     };
 
-    // GPS device came online
-    socket.onDeviceOnline = (imei, protocol) {
-      debugPrint('📡 Device online: $imei [$protocol]');
-      // Update any matching vehicle to isLive = true
-      final idx = _vehicles.indexWhere((v) => v.vehicleReg == imei);
-      if (idx != -1) {
-        _vehicles[idx] = _vehicles[idx].copyWith(isLive: true);
-        notifyListeners();
-      }
-    };
-
+    socket.onDeviceOnline  = (imei, _) => _setOnlineState(imei, true);
+    socket.onDeviceOffline = (imei)    => _setOnlineState(imei, false);
     socket.connect();
   }
 
-  // ═══════════════════════════════════════════════════════
-  // VEHICLE MANAGEMENT
-  // ═══════════════════════════════════════════════════════
-
-  /// Add vehicle: optimistic insert + API call
-  Future<bool> addVehicle(VehicleModel vehicle) async {
-    _vehicles.add(vehicle);
-    notifyListeners();
-    _calculateAnalytics();
-
-    try {
-      final success = await ApiService.registerVehicle(vehicle.toMap());
-      if (success) {
-        _generateVehicleRegisteredAlert(vehicle);
-        debugPrint('✅ Vehicle registered on server: ${vehicle.vehicleReg}');
-      } else {
-        debugPrint('⚠️ Vehicle kept locally (server rejected): ${vehicle.vehicleReg}');
+  void _setOnlineState(String imei, bool online) {
+    for (final key in _vehicles.keys.toList()) {
+      final v = _vehicles[key]!;
+      if (v.vehicleReg?.toUpperCase() == imei.toUpperCase()) {
+        _vehicles[key] = v.copyWith(
+          isOnline:  online,
+          isLive:    online,
+          gpsSignal: online,
+        );
+        notifyListeners();
+        break;
       }
-      return success;
+    }
+  }
+
+  void setVehicleMovementHandler(void Function(Map<String, dynamic>)? h) {
+    _liveTrackingHandler = h;
+  }
+
+  void updateVehiclePositionFromSocket(String id, Map<String, dynamic> data) {
+    final existing = _vehicles[id];
+    if (existing == null) return;
+    _vehicles[id] = existing.copyWith(
+      lat:        _d(data['lat'],     existing.lat),
+      lng:        _d(data['lng'],     existing.lng),
+      speed:      _d(data['speed'],   existing.speed),
+      heading:    _d(data['heading'], existing.heading),
+      gpsSignal:  data['gpsSignal'] is bool
+          ? data['gpsSignal'] as bool
+          : existing.gpsSignal,
+      lastUpdate: DateTime.now(),
+    );
+    notifyListeners();
+  }
+
+  // ── Vehicle CRUD ───────────────────────────────────────────────────────────
+  void selectVehicle(String id) { _selectedVehicleId = id; notifyListeners(); }
+
+  Future<bool> addVehicle(VehicleModel vehicle) async {
+    _vehicles[vehicle.id] = vehicle;
+    notifyListeners();
+    try {
+      await ApiService().registerVehicle(vehicle.toMap());
+      await refreshVehicles(force: true);
+      return true;
     } catch (e) {
-      debugPrint('addVehicle error: $e');
-      return false; // kept locally
+      debugPrint('addVehicle: $e');
+      return false;
     }
   }
 
-  void updateVehicle(String vehicleId, VehicleModel updated) {
-    final idx = _vehicles.indexWhere((v) => v.id == vehicleId);
-    if (idx != -1) {
-      _vehicles[idx] = updated;
-      notifyListeners();
-      _calculateAnalytics();
-      // Persist to backend
-      ApiService.updateVehicle(vehicleId, updated.toMap()).catchError((e) {
-        debugPrint('updateVehicle API error: $e');
-      });
+  Future<bool> registerVehicleWithImei({
+    required VehicleModel vehicle,
+    required String imei,
+  }) async {
+    _vehicles[vehicle.id] = vehicle;
+    notifyListeners();
+    try {
+      final payload = {
+        'name':       vehicle.name,
+        'vehicleReg': vehicle.vehicleReg ?? vehicle.name,
+        'type':       vehicle.type.name,
+        'pocName':    vehicle.pocName,
+        'pocContact': vehicle.pocContact,
+        'latitude':   vehicle.lat,
+        'longitude':  vehicle.lng,
+        'fuel':       vehicle.fuel,
+        'imei':       imei,
+      };
+      final ok = await ApiService().registerVehicle(payload);
+      if (ok) await refreshVehicles(force: true);
+      return ok;
+    } catch (e) {
+      debugPrint('registerVehicleWithImei: $e');
+      return false;
     }
   }
 
-  void removeVehicle(String vehicleId) {
-    _vehicles.removeWhere((v) => v.id == vehicleId);
-    if (_selectedVehicleId == vehicleId) {
-      _selectedVehicleId = _vehicles.isNotEmpty ? _vehicles.first.id : null;
+  bool updateVehicle(String id, VehicleModel updated) {
+    if (!_vehicles.containsKey(id)) return false;
+    _vehicles[id] = updated;
+    notifyListeners();
+    ApiService().updateVehicle(id, updated.toMap()).catchError((_) {});
+    return true;
+  }
+
+  bool removeVehicle(String id) {
+    _alertEngine.clearVehicle(id); // ✅ NEW — clean up alert state
+    _vehicles.remove(id);
+    notifyListeners();
+    ApiService().deleteVehicle(id).catchError((_) {});
+    return true;
+  }
+
+  // ── Alerts ─────────────────────────────────────────────────────────────────
+  void addAlert(AlertModel alert) {
+    // Skip if duplicate ID already exists and is not newer
+    final existing = _alerts[alert.id];
+    if (existing != null &&
+        !alert.timestamp.isAfter(existing.timestamp)) return;
+    _alerts[alert.id] = alert;
+    notifyListeners();
+  }
+
+  void removeAlert(String id)  { _alerts.remove(id);  notifyListeners(); }
+  void clearAllAlerts()        { _alerts.clear();      notifyListeners(); }
+
+  void markAlertRead(String id) {
+    final a = _alerts[id]; if (a == null) return;
+    _alerts[id] = a.copyWith(isRead: true); notifyListeners();
+  }
+
+  void markAllAlertsRead() {
+    for (final k in _alerts.keys.toList()) {
+      final a = _alerts[k]!;
+      if (!a.isRead) _alerts[k] = a.copyWith(isRead: true);
     }
     notifyListeners();
-    _calculateAnalytics();
-    ApiService.deleteVehicle(vehicleId).catchError((e) {
-      debugPrint('deleteVehicle API error: $e');
+  }
+
+  Future<void> acknowledgeAlert(String id) async {
+    final a = _alerts[id]; if (a == null) return;
+    _alerts[id] = a.copyWith(isRead: true, isAcknowledged: true);
+    notifyListeners();
+    ApiService().acknowledgeAlert(id).catchError((_) {});
+  }
+
+  Future<void> acknowledgeAllAlerts() async {
+    markAllAlertsRead();
+    ApiService().acknowledgeAllAlerts().catchError((_) {});
+  }
+
+  // ── Profile ────────────────────────────────────────────────────────────────
+  void updateUserProfile({
+    required String name,
+    required String email,
+    required String location,
+    required String plan,
+  }) => notifyListeners();
+
+  // ── Auto refresh ───────────────────────────────────────────────────────────
+  void _startAutoRefresh() {
+    _refreshTimer?.cancel();
+    _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      refreshVehicles(force: false);
     });
   }
 
-  void selectVehicle(String vehicleId) {
-    _selectedVehicleId = vehicleId;
-    notifyListeners();
+  // ── Helpers ────────────────────────────────────────────────────────────────
+  static double? _d(dynamic v, double? fb) {
+    if (v == null) return fb;
+    if (v is num)  return v.toDouble();
+    return double.tryParse(v.toString()) ?? fb;
   }
 
-  /// Fetch latest vehicle list from backend REST
-  Future<void> refreshVehicles() async {
-    try {
-      final liveVehicles = await ApiService.fetchLiveVehicles();
-      if (liveVehicles.isNotEmpty) {
-        final localOnly = _vehicles
-            .where((v) => !liveVehicles.any((lv) => lv.id == v.id))
-            .toList();
-        _vehicles = [...localOnly, ...liveVehicles];
-      }
-      _error = null;
-      notifyListeners();
-      _calculateAnalytics();
-    } catch (e) {
-      debugPrint('refreshVehicles error: $e');
-      _error = 'Sync failed';
-    }
+  static VehicleStatus? _parseStatus(dynamic v) {
+    if (v == null) return null;
+    final s = v.toString().toLowerCase();
+    if (s.contains('moving'))  return VehicleStatus.moving;
+    if (s.contains('idle'))    return VehicleStatus.idle;
+    if (s.contains('park'))    return VehicleStatus.parked;
+    if (s.contains('offline')) return VehicleStatus.offline;
+    return null;
   }
 
-  // ═══════════════════════════════════════════════════════
-  // ALERT MANAGEMENT
-  // ═══════════════════════════════════════════════════════
+  Map<String, dynamic> _norm(Map<String, dynamic> d) {
+    final lat = (d['lat'] ?? d['latitude']);
+    final lng = (d['lng'] ?? d['longitude']);
 
-  void addAlert(AlertModel alert) {
-    // Dedup: ignore same vehicle + type within window
-    final now = DateTime.now();
-    final isDuplicate = _alerts.any((a) =>
-        a.vehicleId == alert.vehicleId &&
-        a.type == alert.type &&
-        now.difference(a.timestamp) < _dedupWindow);
-
-    if (!isDuplicate) {
-      _alerts.insert(0, alert);
-      notifyListeners();
-      if (_notificationsEnabled) {
-        debugPrint('🔔 Alert: ${alert.title}');
-      }
-    }
-  }
-
-  void acknowledgeAlert(String alertId) {
-    final idx = _alerts.indexWhere((a) => a.id == alertId);
-    if (idx != -1) {
-      _alerts[idx] = _alerts[idx].copyWith(isAcknowledged: true, isRead: true);
-      notifyListeners();
-      ApiService.acknowledgeAlert(alertId).catchError((_) {});
-    }
-  }
-
-  void markAlertRead(String alertId) {
-    final idx = _alerts.indexWhere((a) => a.id == alertId);
-    if (idx != -1) {
-      _alerts[idx] = _alerts[idx].copyWith(
-          isRead: true, isAcknowledged: _alerts[idx].isAcknowledged);
-      notifyListeners();
-    }
-  }
-
-  void clearAllAlerts() {
-    _alerts.clear();
-    notifyListeners();
-    ApiService.acknowledgeAllAlerts().catchError((_) {});
-  }
-
-  Future<void> refreshAlerts() async {
-    try {
-      final fetched = await ApiService.fetchAlerts();
-      _alerts = fetched;
-      notifyListeners();
-    } catch (e) {
-      debugPrint('refreshAlerts error: $e');
-    }
-  }
-
-  // ═══════════════════════════════════════════════════════
-  // ANALYTICS
-  // ═══════════════════════════════════════════════════════
-
-  void _calculateAnalytics() {
-    if (_vehicles.isEmpty) {
-      _analytics = {'totalDistance': 0.0, 'totalTrips': 0};
-      return;
+    final lklRaw = d['lastKnownLocation'];
+    Map<String, dynamic>? lkl;
+    if (lklRaw is Map<String, dynamic>) {
+      lkl = {
+        ...lklRaw,
+        'latitude':  (lklRaw['latitude']  ?? lklRaw['lat']  as num?)?.toDouble(),
+        'longitude': (lklRaw['longitude'] ?? lklRaw['lng']  as num?)?.toDouble(),
+        'speed':     (lklRaw['speed']    as num?)?.toDouble(),
+        'heading':   (lklRaw['heading']  as num?)?.toDouble(),
+        'altitude':  (lklRaw['altitude'] as num?)?.toDouble(),
+        'voltage':   (lklRaw['voltage']  as num?)?.toDouble(),
+        'odometer':  (lklRaw['odometer'] as num?)?.toDouble(),
+        'address':    lklRaw['address']   as String?,
+        'timestamp':  lklRaw['timestamp'] as String?,
+      };
     }
 
-    // Sum today's history from vehicles that have it
-    double totalDist  = 0.0;
-    int    totalTrips = 0;
-    for (final v in _vehicles) {
-      // Vehicle model doesn't expose history directly from the map —
-      // these come from the backend seed data. Use avgSpeed as fallback.
-    }
-
-    // Fallback calculation until trip-history endpoint is integrated
-    _analytics = {
-      'totalDistance': 125.8 + (totalVehicles * 15.0),
-      'totalTrips':    15    + (totalVehicles * 2),
-      'avgSpeed':      avgSpeed,
-      'uptime': totalVehicles > 0
-          ? (liveVehicles / totalVehicles * 100)
-          : 0.0,
+    return {
+      ...d,
+      'id':          (d['id'] ?? d['vehicleId'] ?? d['_id'] ?? '').toString(),
+      'lat':          lat,
+      'lng':          lng,
+      'latitude':     lat,
+      'longitude':    lng,
+      'driverName':   d['driverName']  ?? d['pocName'],
+      'driverPhone':  d['driverPhone'] ?? d['pocContact'],
+      'timestamp':    d['timestamp']   ?? d['lastUpdate'],
+      'gps':          d['gps']         ?? d['gpsSignal'] ?? true,
+      'gpsSignal':    d['gps']         ?? d['gpsSignal'] ?? true,
+      'isOnline':          d['isOnline']       ?? false,
+      'lastOnlineAt':      d['lastOnlineAt'],
+      'offlineDuration':   d['offlineDuration'],
+      'lastKnownLocation': lkl,
     };
   }
 
-  Future<Map<String, dynamic>> getVehicleAnalytics(String vehicleId) async {
-    return ApiService.fetchVehicleAnalytics(vehicleId);
-  }
-
-  // ═══════════════════════════════════════════════════════
-  // AUTO REFRESH (REST fallback if socket disconnects)
-  // ═══════════════════════════════════════════════════════
-
-  void startAutoRefresh() {
-    _refreshTimer?.cancel();
-    _refreshTimer = Timer.periodic(
-        _refreshInterval, (_) => refreshVehicles());
-  }
-
-  void stopAutoRefresh() {
-    _refreshTimer?.cancel();
-    _refreshTimer = null;
-  }
-
-  void _startAlertMonitor() {
-    _alertMonitorTimer?.cancel();
-    _alertMonitorTimer = Timer.periodic(
-      const Duration(seconds: 15),
-      (_) => _checkAlerts(),
-    );
-  }
-
-  void _checkAlerts() {
-    // Take a snapshot to avoid concurrent-modification errors
-    final snapshot = List<VehicleModel>.from(_vehicles);
-    for (final v in snapshot) {
-      _checkOverspeed(v);
-      _checkLowFuel(v);
-      _checkLowBattery(v);
-    }
-  }
-
-  void _checkOverspeed(VehicleModel v) {
-    if (v.speed > 80 && v.isLive) {
-      addAlert(AlertModel(
-        id:          'os_${DateTime.now().millisecondsSinceEpoch}',
-        vehicleId:   v.id,
-        vehicleReg:  v.vehicleReg ?? '',
-        title:       '🚨 Overspeed Alert',
-        message:     '${v.vehicleReg ?? v.name} is at ${v.speed.toStringAsFixed(0)} km/h',
-        type:        AlertType.overspeed,
-        priority:    AlertPriority.critical,
-        timestamp:   DateTime.now(),
-        latitude:    v.lat,
-        longitude:   v.lng,
-        speed:       v.speed,
-      ));
-    }
-  }
-
-  void _checkLowFuel(VehicleModel v) {
-    if (v.fuel < 15) {
-      addAlert(AlertModel(
-        id:          'fuel_${DateTime.now().millisecondsSinceEpoch}',
-        vehicleId:   v.id,
-        vehicleReg:  v.vehicleReg ?? '',
-        title:       '⛽ Low Fuel Warning',
-        message:     '${v.vehicleReg ?? v.name} fuel at ${v.fuel.toStringAsFixed(0)}%',
-        type:        AlertType.lowFuel,
-        priority:    AlertPriority.medium,
-        timestamp:   DateTime.now(),
-        latitude:    v.lat,
-        longitude:   v.lng,
-      ));
-    }
-  }
-
-  void _checkLowBattery(VehicleModel v) {
-    final batt = v.batteryLevel;
-    if (batt != null && batt < 20) {
-      addAlert(AlertModel(
-        id:          'batt_${DateTime.now().millisecondsSinceEpoch}',
-        vehicleId:   v.id,
-        vehicleReg:  v.vehicleReg ?? '',
-        title:       '🔋 Low Battery',
-        message:     '${v.vehicleReg ?? v.name} battery at ${batt.toStringAsFixed(0)}%',
-        type:        AlertType.lowBattery,
-        priority:    AlertPriority.medium,
-        timestamp:   DateTime.now(),
-        latitude:    v.lat,
-        longitude:   v.lng,
-      ));
-    }
-  }
-
-  void _generateVehicleRegisteredAlert(VehicleModel v) {
-    addAlert(AlertModel(
-      id:          'reg_${DateTime.now().millisecondsSinceEpoch}',
-      vehicleId:   v.id,
-      vehicleReg:  v.vehicleReg ?? '',
-      title:       '✅ Vehicle Registered',
-      message:     '${v.vehicleReg ?? v.name} added to fleet',
-      type:        AlertType.ignitionOn,
-      priority:    AlertPriority.low,
-      timestamp:   DateTime.now(),
-      latitude:    v.lat,
-      longitude:   v.lng,
-    ));
-  }
-
-  // ═══════════════════════════════════════════════════════
-  // DISPOSE
-  // ═══════════════════════════════════════════════════════
+  // ── Dispose ────────────────────────────────────────────────────────────────
   @override
   void dispose() {
-    stopAutoRefresh();
-    _alertMonitorTimer?.cancel();
+    _alertEngine.dispose(); // ✅ NEW
+    _refreshTimer?.cancel();
     SocketService().disconnect();
     super.dispose();
   }

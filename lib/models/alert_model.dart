@@ -1,365 +1,339 @@
 // lib/models/alert_model.dart
-//
-// Unified AlertModel — merges all 3 versions you had.
-// ✅ AlertType includes 'idle' and 'parking' from v3
-// ✅ fromJson handles backend field names (_id → id, etc.)
-// ✅ vehicleReg as primary display ID
-// ✅ copyWith preserves existing isAcknowledged
-
 import 'package:flutter/material.dart';
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ENUMS
-// ─────────────────────────────────────────────────────────────────────────────
 
 enum AlertPriority { critical, high, medium, low }
 
 enum AlertType {
+  // Speed
   overspeed,
-  powerCut,
-  geofenceExit,
-  geofenceEnter,
-  unauthorizedMovement,
-  ignitionOn,
-  ignitionOff,
+  extremeOverspeed,
+  // Driving behaviour
   harshBraking,
   harshAcceleration,
+  // Geofence
+  geofenceExit,
+  geofenceEnter,
+  // Engine / power
+  ignitionOn,
+  ignitionOff,
+  powerCut,
+  // Vehicle state
+  idling,
+  parking,
+  unauthorizedMovement,
+  // Device health
   lowFuel,
   lowBattery,
   gpsLost,
-  idle,
-  parking,
+  // Maintenance
   engineOverheat,
   maintenanceDue,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ALERT THEME
-// ─────────────────────────────────────────────────────────────────────────────
-
+@immutable
 class AlertTheme {
   final Color    primary;
   final IconData icon;
-  final String   soundFile;    // '' = no sound yet
   final String   categoryLabel;
-
-  const AlertTheme({
+  const AlertTheme._({
     required this.primary,
     required this.icon,
-    required this.soundFile,
     required this.categoryLabel,
   });
 
   static AlertTheme of(AlertType type) {
     switch (type) {
       case AlertType.overspeed:
-        return const AlertTheme(
-          primary:       Color(0xffef4444),
-          icon:          Icons.speed_rounded,
-          soundFile:     '',
+        return const AlertTheme._(
+          primary: Color(0xffef4444),
+          icon: Icons.speed,
           categoryLabel: 'Speed',
         );
-      case AlertType.powerCut:
-        return const AlertTheme(
-          primary:       Color(0xffef4444),
-          icon:          Icons.power_off_rounded,
-          soundFile:     '',
-          categoryLabel: 'Power',
-        );
-      case AlertType.geofenceExit:
-        return const AlertTheme(
-          primary:       Color(0xfff59e0b),
-          icon:          Icons.location_off_rounded,
-          soundFile:     'geofence.mpeg',
-          categoryLabel: 'Geofence',
-        );
-      case AlertType.geofenceEnter:
-        return const AlertTheme(
-          primary:       Color(0xff10b981),
-          icon:          Icons.location_on_rounded,
-          soundFile:     'geofence.mpeg',
-          categoryLabel: 'Geofence',
-        );
-      case AlertType.unauthorizedMovement:
-        return const AlertTheme(
-          primary:       Color(0xfff97316),
-          icon:          Icons.security_rounded,
-          soundFile:     '',
-          categoryLabel: 'Security',
-        );
-      case AlertType.ignitionOn:
-        return const AlertTheme(
-          primary:       Color(0xff3b82f6),
-          icon:          Icons.flash_on_rounded,
-          soundFile:     'ignition on.mpeg',
-          categoryLabel: 'Ignition',
-        );
-      case AlertType.ignitionOff:
-        return const AlertTheme(
-          primary:       Color(0xff94a3b8),
-          icon:          Icons.power_settings_new_rounded,
-          soundFile:     'ignition off.mpeg',
-          categoryLabel: 'Ignition',
+      case AlertType.extremeOverspeed:
+        return const AlertTheme._(
+          primary: Color(0xffdc2626),
+          icon: Icons.speed,
+          categoryLabel: 'Speed',
         );
       case AlertType.harshBraking:
-        return const AlertTheme(
-          primary:       Color(0xffa855f7),
-          icon:          Icons.crisis_alert_rounded,
-          soundFile:     '',
+        return const AlertTheme._(
+          primary: Color(0xffef4444),
+          icon: Icons.warning_amber_rounded,
           categoryLabel: 'Driving',
         );
       case AlertType.harshAcceleration:
-        return const AlertTheme(
-          primary:       Color(0xffe879f9),
-          icon:          Icons.arrow_upward_rounded,
-          soundFile:     '',
+        return const AlertTheme._(
+          primary: Color(0xfff97316),
+          icon: Icons.arrow_upward_rounded,
           categoryLabel: 'Driving',
         );
-      case AlertType.lowFuel:
-        return const AlertTheme(
-          primary:       Color(0xfffbbf24),
-          icon:          Icons.local_gas_station_rounded,
-          soundFile:     '',
-          categoryLabel: 'Fuel',
+      case AlertType.geofenceExit:
+        return const AlertTheme._(
+          primary: Color(0xfff59e0b),
+          icon: Icons.location_off_rounded,
+          categoryLabel: 'Geofence',
         );
-      case AlertType.lowBattery:
-        return const AlertTheme(
-          primary:       Color(0xfffbbf24),
-          icon:          Icons.battery_alert_rounded,
-          soundFile:     '',
-          categoryLabel: 'Battery',
+      case AlertType.geofenceEnter:
+        return const AlertTheme._(
+          primary: Color(0xff10b981),
+          icon: Icons.location_on_rounded,
+          categoryLabel: 'Geofence',
         );
-      case AlertType.gpsLost:
-        return const AlertTheme(
-          primary:       Color(0xffef4444),
-          icon:          Icons.gps_off_rounded,
-          soundFile:     '',
-          categoryLabel: 'GPS',
+      case AlertType.ignitionOn:
+        return const AlertTheme._(
+          primary: Color(0xff10b981),
+          icon: Icons.power_rounded,
+          categoryLabel: 'Ignition',
         );
-      case AlertType.idle:
-        return const AlertTheme(
-          primary:       Color(0xfff97316),
-          icon:          Icons.hourglass_bottom_rounded,
-          soundFile:     'idle.mpeg',
+      case AlertType.ignitionOff:
+        return const AlertTheme._(
+          primary: Color(0xff6b7280),
+          icon: Icons.power_off_rounded,
+          categoryLabel: 'Ignition',
+        );
+      case AlertType.powerCut:
+        return const AlertTheme._(
+          primary: Color(0xffef4444),
+          icon: Icons.flash_off_rounded,
+          categoryLabel: 'Power',
+        );
+      case AlertType.idling:
+        return const AlertTheme._(
+          primary: Color(0xfffbbf24),
+          icon: Icons.pause_circle_outline_rounded,
           categoryLabel: 'Engine',
         );
       case AlertType.parking:
-        return const AlertTheme(
-          primary:       Color(0xff6366f1),
-          icon:          Icons.local_parking_rounded,
-          soundFile:     'parking alert.mpeg',
+        return const AlertTheme._(
+          primary: Color(0xff3b82f6),
+          icon: Icons.local_parking_rounded,
           categoryLabel: 'Parking',
         );
+      case AlertType.unauthorizedMovement:
+        return const AlertTheme._(
+          primary: Color(0xffef4444),
+          icon: Icons.security_rounded,
+          categoryLabel: 'Security',
+        );
+      case AlertType.lowFuel:
+        return const AlertTheme._(
+          primary: Color(0xfff97316),
+          icon: Icons.local_gas_station_rounded,
+          categoryLabel: 'Fuel',
+        );
+      case AlertType.lowBattery:
+        return const AlertTheme._(
+          primary: Color(0xff3b82f6),
+          icon: Icons.battery_alert_rounded,
+          categoryLabel: 'Battery',
+        );
+      case AlertType.gpsLost:
+        return const AlertTheme._(
+          primary: Color(0xff8b5cf6),
+          icon: Icons.gps_off_rounded,
+          categoryLabel: 'GPS',
+        );
       case AlertType.engineOverheat:
-        return const AlertTheme(
-          primary:       Color(0xffff6b35),
-          icon:          Icons.thermostat_rounded,
-          soundFile:     '',
+        return const AlertTheme._(
+          primary: Color(0xffef4444),
+          icon: Icons.thermostat_rounded,
           categoryLabel: 'Engine',
         );
       case AlertType.maintenanceDue:
-        return const AlertTheme(
-          primary:       Color(0xff84cc16),
-          icon:          Icons.build_rounded,
-          soundFile:     '',
+        return const AlertTheme._(
+          primary: Color(0xff6b7280),
+          icon: Icons.build_rounded,
           categoryLabel: 'Maintenance',
         );
     }
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ALERT MODEL
-// ─────────────────────────────────────────────────────────────────────────────
-
+@immutable
 class AlertModel {
   final String        id;
   final String        vehicleId;
-  final String        vehicleReg;     // primary display identifier
-  final String?       vehicleName;    // friendly name (optional)
-  final String?       pocName;
-  final String?       pocContact;
-  final String        vehicleType;
+  final String        vehicleReg;
+  final String        vehicleName;
   final String        title;
   final String        message;
   final AlertType     type;
   final AlertPriority priority;
   final DateTime      timestamp;
-  final double?       speed;
   final double?       latitude;
   final double?       longitude;
-  bool isAcknowledged;
-  bool isRead;
+  final double?       speed;
+  final String?       pocName;
+  final String?       pocContact;
+  final String?       vehicleType;
+  final bool          isRead;
+  final bool          isAcknowledged;
 
-  AlertModel({
+  const AlertModel({
     required this.id,
     required this.vehicleId,
     required this.vehicleReg,
-    this.vehicleName,
-    this.pocName,
-    this.pocContact,
-    this.vehicleType = 'car',
     required this.title,
     required this.message,
     required this.type,
     required this.priority,
     required this.timestamp,
-    this.speed,
+    this.vehicleName    = '',
     this.latitude,
     this.longitude,
-    this.isAcknowledged = false,
+    this.speed,
+    this.pocName,
+    this.pocContact,
+    this.vehicleType,
     this.isRead         = false,
+    this.isAcknowledged = false,
   });
 
-  AlertTheme get theme => AlertTheme.of(type);
-
-  String get priorityLabel {
-    switch (priority) {
-      case AlertPriority.critical: return 'CRITICAL';
-      case AlertPriority.high:     return 'HIGH';
-      case AlertPriority.medium:   return 'MEDIUM';
-      case AlertPriority.low:      return 'LOW';
-    }
-  }
+  // ── Computed getters ────────────────────────────────────────────────────────
+  AlertTheme get theme         => AlertTheme.of(type);
+  bool       get isUrgent      => priority == AlertPriority.critical;
+  String     get priorityLabel => priority.name.toUpperCase();
 
   Color get priorityColor {
     switch (priority) {
       case AlertPriority.critical: return const Color(0xffef4444);
       case AlertPriority.high:     return const Color(0xfff97316);
-      case AlertPriority.medium:   return const Color(0xff3b82f6);
-      case AlertPriority.low:      return const Color(0xff94a3b8);
+      case AlertPriority.medium:   return const Color(0xfffbbf24);
+      case AlertPriority.low:      return const Color(0xff10b981);
     }
   }
 
-  bool get isUrgent =>
-      priority == AlertPriority.critical || priority == AlertPriority.high;
-
-  // ── FROM JSON (backend response) ──────────────────────────────────────────
-  factory AlertModel.fromJson(Map<String, dynamic> j) {
-    try {
-      return AlertModel(
-        id: j['id']?.toString() ??
-            j['_id']?.toString() ??
-            'alert_${DateTime.now().millisecondsSinceEpoch}',
-        vehicleId:   j['vehicleId']?.toString() ?? '',
-        vehicleReg:  j['vehicleReg']?.toString() ??
-                     j['vehicleNumber']?.toString() ?? 'N/A',
-        vehicleName: j['vehicleName']?.toString() ?? j['name']?.toString(),
-        pocName:     j['pocName']?.toString() ??
-                     j['driverName']?.toString(),
-        pocContact:  j['pocContact']?.toString() ??
-                     j['driverPhone']?.toString(),
-        vehicleType: j['vehicleType']?.toString() ?? 'car',
-        title:       j['title']   ?? 'Alert',
-        message:     j['message'] ?? '',
-        type:        _parseType(j['type']),
-        priority:    _parsePriority(j['priority']),
-        timestamp:   _parseTs(
-            j['timestamp'] ?? j['time'] ?? j['createdAt']),
-        speed:       (j['speed'] as num?)?.toDouble(),
-        latitude:    (j['latitude']  ?? j['lat'])  as double?,
-        longitude:   (j['longitude'] ?? j['lng']) as double?,
-        isAcknowledged: j['isAcknowledged'] ?? false,
-        isRead:         j['isRead']          ?? false,
-      );
-    } catch (e) {
-      debugPrint('AlertModel.fromJson error: $e');
-      return AlertModel(
-        id:         'err_${DateTime.now().millisecondsSinceEpoch}',
-        vehicleId:  '',
-        vehicleReg: 'N/A',
-        title:      'Parse Error',
-        message:    'Failed to parse alert',
-        type:       AlertType.lowFuel,
-        priority:   AlertPriority.low,
-        timestamp:  DateTime.now(),
-      );
-    }
+  String get timeAgo {
+    final d = DateTime.now().difference(timestamp);
+    if (d.inSeconds < 60) return '${d.inSeconds}s ago';
+    if (d.inMinutes < 60) return '${d.inMinutes}m ago';
+    if (d.inHours   < 24) return '${d.inHours}h ago';
+    return '${d.inDays}d ago';
   }
 
-  factory AlertModel.fromMap(Map<String, dynamic> map) =>
-      AlertModel.fromJson(map);
+  String get displayVehicle => vehicleName.isNotEmpty ? vehicleName : vehicleReg;
 
+  bool get hasLocation => latitude != null && longitude != null;
+
+  // ── fromJson ────────────────────────────────────────────────────────────────
+  factory AlertModel.fromJson(Map<String, dynamic> j) => AlertModel(
+    id:             _s(j['id']   ?? j['_id'])   ?? '',
+    vehicleId:      _s(j['vehicleId'] ?? j['vehicle']) ?? '',
+    vehicleReg:     _s(j['vehicleReg'])          ?? 'N/A',
+    vehicleName:    _s(j['vehicleName'])          ?? '',
+    title:          _s(j['title'])                ?? '',
+    message:        _s(j['message'])              ?? '',
+    type:           _parseType(j['type']),
+    priority:       _parsePriority(j['priority'] ?? j['severity']),
+    timestamp:      _parseTime(j['timestamp'] ?? j['createdAt']),
+    latitude:       _d(j['latitude']  ?? j['lat']),
+    longitude:      _d(j['longitude'] ?? j['lng']),
+    speed:          _d(j['speed']),
+    pocName:        _s(j['pocName']),
+    pocContact:     _s(j['pocContact']),
+    vehicleType:    _s(j['vehicleType']),
+    isRead:         j['isRead']         == true,
+    isAcknowledged: j['isAcknowledged'] == true,
+  );
+
+  // ── toJson ──────────────────────────────────────────────────────────────────
   Map<String, dynamic> toJson() => {
-        'id':            id,
-        'vehicleId':     vehicleId,
-        'vehicleReg':    vehicleReg,
-        'vehicleName':   vehicleName,
-        'pocName':       pocName,
-        'pocContact':    pocContact,
-        'vehicleType':   vehicleType,
-        'title':         title,
-        'message':       message,
-        'type':          type.name,
-        'priority':      priority.name,
-        'timestamp':     timestamp.toIso8601String(),
-        'speed':         speed,
-        'latitude':      latitude,
-        'longitude':     longitude,
-        'isAcknowledged': isAcknowledged,
-        'isRead':         isRead,
-      };
+    'id':             id,
+    'vehicleId':      vehicleId,
+    'vehicleReg':     vehicleReg,
+    'vehicleName':    vehicleName,
+    'title':          title,
+    'message':        message,
+    'type':           type.name,
+    'priority':       priority.name,
+    'timestamp':      timestamp.toIso8601String(),
+    'latitude':       latitude,
+    'longitude':      longitude,
+    'speed':          speed,
+    'pocName':        pocName,
+    'pocContact':     pocContact,
+    'vehicleType':    vehicleType,
+    'isRead':         isRead,
+    'isAcknowledged': isAcknowledged,
+  };
 
-  /// copyWith — preserves isAcknowledged unless explicitly passed
-  AlertModel copyWith({bool? isRead, bool? isAcknowledged}) {
-    return AlertModel(
-      id:             id,
-      vehicleId:      vehicleId,
-      vehicleReg:     vehicleReg,
-      vehicleName:    vehicleName,
-      pocName:        pocName,
-      pocContact:     pocContact,
-      vehicleType:    vehicleType,
-      title:          title,
-      message:        message,
-      type:           type,
-      priority:       priority,
-      timestamp:      timestamp,
-      speed:          speed,
-      latitude:       latitude,
-      longitude:      longitude,
-      isRead:         isRead          ?? this.isRead,
-      isAcknowledged: isAcknowledged  ?? this.isAcknowledged,
-    );
+  // ── copyWith ────────────────────────────────────────────────────────────────
+  AlertModel copyWith({bool? isRead, bool? isAcknowledged}) => AlertModel(
+    id:             id,
+    vehicleId:      vehicleId,
+    vehicleReg:     vehicleReg,
+    vehicleName:    vehicleName,
+    title:          title,
+    message:        message,
+    type:           type,
+    priority:       priority,
+    timestamp:      timestamp,
+    latitude:       latitude,
+    longitude:      longitude,
+    speed:          speed,
+    pocName:        pocName,
+    pocContact:     pocContact,
+    vehicleType:    vehicleType,
+    isRead:         isRead         ?? this.isRead,
+    isAcknowledged: isAcknowledged ?? this.isAcknowledged,
+  );
+
+  // ── Parsers ─────────────────────────────────────────────────────────────────
+  static String? _s(dynamic v) {
+    if (v == null) return null;
+    final s = v.toString().trim();
+    return s.isEmpty ? null : s;
   }
 
-  // ── PARSERS ───────────────────────────────────────────────────────────────
+  static double? _d(dynamic v) {
+    if (v == null) return null;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString());
+  }
+
+  static DateTime _parseTime(dynamic v) {
+    try {
+      if (v == null) return DateTime.now();
+      return DateTime.parse(v.toString());
+    } catch (_) {
+      return DateTime.now();
+    }
+  }
 
   static AlertType _parseType(dynamic v) {
-    if (v == null) return AlertType.idle;
-    final s = v.toString().toLowerCase()
-        .replaceAll(' ', '').replaceAll('_', '');
-    for (final e in AlertType.values) {
-      if (s.contains(e.name.toLowerCase())) return e;
+    final s = v?.toString().toLowerCase().trim() ?? '';
+    // Exact enum name match first
+    for (final t in AlertType.values) {
+      if (t.name.toLowerCase() == s) return t;
     }
-    // Common backend alias mappings
-    if (s.contains('speed'))   return AlertType.overspeed;
-    if (s.contains('fuel'))    return AlertType.lowFuel;
-    if (s.contains('batt'))    return AlertType.lowBattery;
-    if (s.contains('gps'))     return AlertType.gpsLost;
-    if (s.contains('geo'))     return AlertType.geofenceExit;
-    if (s.contains('ignition'))return AlertType.ignitionOn;
-    return AlertType.idle;
+    // Fuzzy match for backend string variants
+    if (s.contains('extreme') || s.contains('120')) return AlertType.extremeOverspeed;
+    if (s.contains('speed'))        return AlertType.overspeed;
+    if (s.contains('harsh') && s.contains('brak')) return AlertType.harshBraking;
+    if (s.contains('harsh') && s.contains('acc'))  return AlertType.harshAcceleration;
+    if (s.contains('harsh'))        return AlertType.harshBraking;
+    if (s.contains('exit'))         return AlertType.geofenceExit;
+    if (s.contains('enter'))        return AlertType.geofenceEnter;
+    if (s.contains('geofence'))     return AlertType.geofenceExit;
+    if (s.contains('park'))         return AlertType.parking;
+    if (s.contains('idle') || s.contains('idling')) return AlertType.idling;
+    if (s.contains('fuel'))         return AlertType.lowFuel;
+    if (s.contains('battery'))      return AlertType.lowBattery;
+    if (s.contains('gps'))          return AlertType.gpsLost;
+    if (s.contains('power') || s.contains('cut'))  return AlertType.powerCut;
+    if (s.contains('ignition') && s.contains('on'))  return AlertType.ignitionOn;
+    if (s.contains('ignition') && s.contains('off')) return AlertType.ignitionOff;
+    if (s.contains('unauthorized') || s.contains('movement')) return AlertType.unauthorizedMovement;
+    if (s.contains('heat'))         return AlertType.engineOverheat;
+    if (s.contains('maintenance'))  return AlertType.maintenanceDue;
+    return AlertType.idling;
   }
 
   static AlertPriority _parsePriority(dynamic v) {
-    if (v == null) return AlertPriority.low;
-    final s = v.toString().toLowerCase();
-    for (final e in AlertPriority.values) {
-      if (s.contains(e.name)) return e;
-    }
-    if (s == 'status') return AlertPriority.low;
+    final s = v?.toString().toLowerCase() ?? '';
+    if (s.contains('crit'))   return AlertPriority.critical;
+    if (s.contains('high'))   return AlertPriority.high;
+    if (s.contains('med'))    return AlertPriority.medium;
     return AlertPriority.low;
-  }
-
-  static DateTime _parseTs(dynamic v) {
-    try {
-      if (v == null)        return DateTime.now();
-      if (v is DateTime)    return v;
-      if (v is String)      return DateTime.tryParse(v) ?? DateTime.now();
-      if (v is int)
-        return DateTime.fromMillisecondsSinceEpoch(v);
-    } catch (_) {}
-    return DateTime.now();
   }
 }

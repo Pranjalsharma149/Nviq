@@ -1,38 +1,120 @@
 // lib/models/vehicle_model.dart
-//
-// ✅ NO Firestore dependency — works with REST + Socket.IO backend
-// ✅ toMap() sends fields backend expects: latitude/longitude, vehicleReg, etc.
-// ✅ fromMap() handles all aliases: lat/latitude, lng/longitude, _id/id, etc.
-// ✅ Supports all 8 vehicle types from kVehicleTypes
-// ✅ pocName / pocContact for driver info (stored as meta on backend)
 
 import 'package:flutter/material.dart';
 
+class VehicleConfig {
+  static const double maxSpeed               = 300.0;
+  static const int    onlineThresholdSeconds = 300;
+  static const bool   debug = bool.fromEnvironment('VEHICLE_DEBUG', defaultValue: false);
+}
+
+enum VehicleStatus { moving, idle, parked, offline, towing, unknown }
+enum VehicleType   { car, truck, bike, auto, bus, van, ambulance, tractor, unknown }
+
+// ── Last Known Location ──────────────────────────────────────────────────────
+class LastKnownLocation {
+  final double?   latitude;
+  final double?   longitude;
+  final double?   speed;
+  final double?   heading;
+  final double?   altitude;
+  final double?   voltage;
+  final double?   odometer;
+  final String?   address;
+  final DateTime? timestamp;
+
+  const LastKnownLocation({
+    this.latitude,
+    this.longitude,
+    this.speed,
+    this.heading,
+    this.altitude,
+    this.voltage,
+    this.odometer,
+    this.address,
+    this.timestamp,
+  });
+
+  bool get hasCoords =>
+      latitude  != null && longitude != null &&
+      !(latitude == 0.0 && longitude == 0.0);
+
+  factory LastKnownLocation.fromMap(Map<String, dynamic> m) {
+    return LastKnownLocation(
+      latitude:  _d(m['latitude']  ?? m['lat']),
+      longitude: _d(m['longitude'] ?? m['lng']),
+      speed:     _d(m['speed']),
+      heading:   _d(m['heading']),
+      altitude:  _d(m['altitude']),
+      voltage:   _d(m['voltage']),
+      odometer:  _d(m['odometer']),
+      address:   m['address']?.toString(),
+      timestamp: _t(m['timestamp']),
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+    'latitude':  latitude,
+    'longitude': longitude,
+    'speed':     speed,
+    'heading':   heading,
+    'altitude':  altitude,
+    'voltage':   voltage,
+    'odometer':  odometer,
+    'address':   address,
+    'timestamp': timestamp?.toIso8601String(),
+  };
+
+  static double? _d(dynamic v) =>
+      v == null ? null : (v is num ? v.toDouble() : double.tryParse(v.toString()));
+
+  static DateTime? _t(dynamic v) {
+    try { return v == null ? null : DateTime.parse(v.toString()).toUtc(); }
+    catch (_) { return null; }
+  }
+}
+
+// ── VehicleModel ─────────────────────────────────────────────────────────────
+@immutable
 class VehicleModel {
   final String  id;
   final String  name;
-  final String  type; // 'car','truck','bike','auto','bus','van','ambulance','tractor'
+  final VehicleType type;
 
-  // ── Primary identifiers ────────────────────────────────────────────────────
-  final String?  vehicleReg;   // Registration number / IMEI key on backend
-  final String?  pocName;      // Driver / POC name
-  final String?  pocContact;   // Driver / POC contact
+  final String? vehicleReg;
+  final String? pocName;
+  final String? pocContact;
 
-  // ── GPS / Telemetry ────────────────────────────────────────────────────────
-  final double   lat;
-  final double   lng;
-  final double   speed;
-  final double   fuel;
-  final double   heading;
-  final String   status;       // moving | idle | offline | towing | parked
-  final DateTime lastUpdate;
-  final double?  batteryLevel;
-  final bool?    gpsSignal;
-  final String?  location;
-  final bool     isLive;
+  // ✅ These come directly from backend toJSON transform:
+  // • Online device  → live GPS coords
+  // • Offline device → lastKnownLocation coords
+  // • No position    → null
+  // Never use raw latitude/longitude from DB — always use these.
+  final double? lat;
+  final double? lng;
 
-  VehicleModel({
+  final double  speed;
+  final double  fuel;
+  final double  heading;
+
+  final VehicleStatus status;
+  final DateTime      lastUpdate;
+  final double?       batteryLevel;
+  final bool          gpsSignal;
+  final String?       location;
+  final bool          isLive;
+  final bool          isOnline;
+  final DateTime?     lastOnlineAt;
+  final String?       offlineDuration;
+  final LastKnownLocation? lastKnownLocation;
+
+  // These come from backend toJSON:
+  final String?   formattedLocationStr;  // 'formattedLocation' field
+  final DateTime? lastGpsTime;           // actual GPS timestamp from device
+
+  const VehicleModel({
     required this.id,
+    required this.name,
     required this.type,
     required this.lat,
     required this.lng,
@@ -41,270 +123,308 @@ class VehicleModel {
     required this.heading,
     required this.status,
     required this.lastUpdate,
+    required this.isOnline,
     this.vehicleReg,
     this.pocName,
     this.pocContact,
     this.batteryLevel,
-    this.gpsSignal,
+    this.gpsSignal           = true,
     this.location,
-    this.isLive = false,
-    String? name,
-  }) : name = name ?? vehicleReg ?? id;
+    this.isLive              = false,
+    this.lastOnlineAt,
+    this.offlineDuration,
+    this.lastKnownLocation,
+    this.formattedLocationStr,
+    this.lastGpsTime,
+  });
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // FROM MAP / JSON  (universal — handles backend + socket payloads)
-  // ─────────────────────────────────────────────────────────────────────────
-  factory VehicleModel.fromMap(Map<String, dynamic> data, {String? id}) {
-    final vehicleId = id ??
-        data['id']?.toString() ??
-        data['_id']?.toString() ??
-        data['imei']?.toString() ??
-        data['deviceId']?.toString() ??
-        'vehicle_${DateTime.now().millisecondsSinceEpoch}';
+  // ── GETTERS ────────────────────────────────────────────────────────────────
 
-    final regNum = data['vehicleReg']?.toString() ??
-        data['vehicleNumber']?.toString() ??
-        data['number']?.toString() ??
-        data['plate']?.toString();
+  String get displayName   => vehicleReg ?? name;
+  String get displayDriver => pocName ?? 'No Driver';
+  String get vehicleTypeKey   => type.name;
+  String get vehicleTypeLabel => type.name.toUpperCase();
 
-    // lat/lng — accepts both naming conventions
-    final lat = (data['lat'] ??
-            data['latitude'] ??
-            data['last_lat'] ??
-            27.1767)
-        .toDouble();
-    final lng = (data['lng'] ??
-            data['lng'] ??
-            data['long'] ??
-            data['longitude'] ??
-            data['last_lng'] ??
-            78.0081)
-        .toDouble();
+  String get displayContact =>
+      (pocContact != null && pocContact!.trim().isNotEmpty)
+          ? pocContact!.trim()
+          : '';
 
-    return VehicleModel(
-      id:           vehicleId,
-      name:         data['name']?.toString() ??
-                    data['vehicleName']?.toString() ??
-                    regNum ??
-                    'Device $vehicleId',
-      type:         _parseVehicleType(
-                        data['type'] ?? data['vehicleType'] ?? 'car'),
-      lat:          lat,
-      lng:          lng,
-      speed:        (data['speed'] ?? data['speedKmh'] ?? 0.0).toDouble(),
-      fuel:         (data['fuel'] ?? data['fuelLevel'] ?? 100.0)
-                        .toDouble()
-                        .clamp(0.0, 100.0),
-      heading:      (data['heading'] ?? data['direction'] ??
-                        data['bearing'] ?? data['course'] ?? 0.0).toDouble(),
-      status:       _parseStatus(data),
-      lastUpdate:   _parseDateTime(
-                        data['lastUpdate'] ?? data['last_updated'] ??
-                        data['timestamp']),
-      vehicleReg:   regNum,
-      pocName:      data['pocName']?.toString() ??
-                    data['driverName']?.toString() ??
-                    data['driver']?.toString(),
-      pocContact:   data['pocContact']?.toString() ??
-                    data['driverContact']?.toString() ??
-                    data['driverPhone']?.toString(),
-      batteryLevel: (data['batteryLevel'] ?? data['battery'] ?? data['power'])
-                        ?.toDouble(),
-      gpsSignal:    data['gpsSignal'] as bool? ??
-                    (data['gps'] == true) ??
-                    (lat != 0 && lng != 0),
-      location:     data['location']?.toString() ??
-                    data['address']?.toString(),
-      isLive:       data['isLive'] as bool? ?? false,
-    );
+  // ✅ Use lat/lng directly — backend toJSON already resolved the correct coords.
+  // Only fall back to lastKnownLocation if backend somehow sent null.
+  bool _isUsableCoord(double? v) => v != null && v != 0.0;
+
+  double? get displayLat {
+    if (_isUsableCoord(lat)) return lat;
+    if (lastKnownLocation?.hasCoords == true) return lastKnownLocation!.latitude;
+    return null;
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // TO MAP  (sent to backend REST API)
-  // ─────────────────────────────────────────────────────────────────────────
-  // Backend Vehicle model expects:
-  //   name, vehicleReg, type, latitude, longitude, speed, fuel,
-  //   batteryLevel, heading, status, gpsSignal, isLive
-  // Extra fields (pocName, pocContact) are passed through and stored.
-  Map<String, dynamic> toMap() {
-    return {
-      'id':           id,
-      'name':         name,
-      'vehicleReg':   vehicleReg ?? name,
-      'type':         type,
-      'latitude':     lat,
-      'longitude':    lng,
-      'speed':        speed,
-      'fuel':         fuel,
-      'batteryLevel': batteryLevel ?? 100,
-      'heading':      heading,
-      'status':       status,
-      'gpsSignal':    gpsSignal ?? false,
-      'isLive':       isLive,
-      'lastUpdate':   lastUpdate.toIso8601String(),
-      // Driver fields
-      'pocName':      pocName,
-      'pocContact':   pocContact,
-      'location':     location,
-    };
+  double? get displayLng {
+    if (_isUsableCoord(lng)) return lng;
+    if (lastKnownLocation?.hasCoords == true) return lastKnownLocation!.longitude;
+    return null;
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // COPY WITH
-  // ─────────────────────────────────────────────────────────────────────────
-  VehicleModel copyWith({
-    String? id, String? name, String? type,
-    double? lat, double? lng, double? speed, double? fuel, double? heading,
-    String? status, DateTime? lastUpdate,
-    String? vehicleReg, String? pocName, String? pocContact,
-    double? batteryLevel, bool? gpsSignal, String? location, bool? isLive,
-  }) {
-    return VehicleModel(
-      id:           id          ?? this.id,
-      name:         name        ?? this.name,
-      type:         type        ?? this.type,
-      lat:          lat         ?? this.lat,
-      lng:          lng         ?? this.lng,
-      speed:        speed       ?? this.speed,
-      fuel:         fuel        ?? this.fuel,
-      heading:      heading     ?? this.heading,
-      status:       status      ?? this.status,
-      lastUpdate:   lastUpdate  ?? this.lastUpdate,
-      vehicleReg:   vehicleReg  ?? this.vehicleReg,
-      pocName:      pocName     ?? this.pocName,
-      pocContact:   pocContact  ?? this.pocContact,
-      batteryLevel: batteryLevel ?? this.batteryLevel,
-      gpsSignal:    gpsSignal   ?? this.gpsSignal,
-      location:     location    ?? this.location,
-      isLive:       isLive      ?? this.isLive,
-    );
+  bool get hasLocation => displayLat != null && displayLng != null;
+
+  // Offline label
+  String get offlineLabel {
+    if (isOnline) return 'Online';
+    if (offlineDuration != null) return 'Offline $offlineDuration';
+    if (lastOnlineAt != null) {
+      final diff = DateTime.now().difference(lastOnlineAt!);
+      if (diff.inDays    > 0) return 'Offline ${diff.inDays}d ${diff.inHours.remainder(24)}h';
+      if (diff.inHours   > 0) return 'Offline ${diff.inHours}h ${diff.inMinutes.remainder(60)}m';
+      if (diff.inMinutes > 0) return 'Offline ${diff.inMinutes}m';
+      return 'Offline just now';
+    }
+    return 'Offline';
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // UI UTILITIES
-  // ─────────────────────────────────────────────────────────────────────────
+  // Voltage from last known location
+  String get voltageLabel {
+    final v = lastKnownLocation?.voltage;
+    return v != null ? '${v.toStringAsFixed(1)}V' : '--';
+  }
 
-  String get displayName    => vehicleReg ?? name;
-  String get displayDriver  => pocName ?? 'No Driver Assigned';
-  String get displayContact => pocContact ?? '';
+  // Odometer from last known location
+  String get odometerLabel {
+    final o = lastKnownLocation?.odometer;
+    return o != null ? '${o.toStringAsFixed(0)} KM' : '--';
+  }
 
-  String get displayStatus {
-    switch (status.toLowerCase()) {
-      case 'moving':
-      case 'running': return 'Moving';
-      case 'idle':
-      case 'stopped': return 'Idle';
-      case 'parked':  return 'Parked';
-      case 'offline': return 'Offline';
-      case 'towing':  return 'Towing';
-      default:        return status.capitalize();
+  // Last GPS time — use backend's lastGpsTime field directly
+  String get lastSeenLabel {
+    final t = lastGpsTime ?? lastKnownLocation?.timestamp ?? lastOnlineAt;
+    if (t == null) return 'Never';
+    final diff = DateTime.now().difference(t);
+    if (diff.inSeconds < 10)  return 'just now';
+    if (diff.inMinutes < 1)   return '${diff.inSeconds}s ago';
+    if (diff.inHours   < 1)   return '${diff.inMinutes}m ago';
+    if (diff.inDays    < 1)   return '${diff.inHours}h ago';
+    return '${diff.inDays}d ago';
+  }
+
+  String get lastUpdateAgo {
+    final diff = DateTime.now().difference(lastUpdate);
+    if (diff.inSeconds < 10)  return 'just now';
+    if (diff.inMinutes < 1)   return '${diff.inSeconds}s ago';
+    if (diff.inHours   < 1)   return '${diff.inMinutes}m ago';
+    if (diff.inDays    < 1)   return '${diff.inHours}h ago';
+    return '${diff.inDays}d ago';
+  }
+
+  // ✅ Use backend's formattedLocation directly — it already resolves
+  // live address vs last known address vs 'Location unavailable'
+  String get formattedLocation =>
+      formattedLocationStr ??
+      location             ??
+      lastKnownLocation?.address ??
+      'Unknown location';
+
+  Color get vehicleColor {
+    switch (type) {
+      case VehicleType.car:       return const Color(0xff3b82f6);
+      case VehicleType.truck:     return const Color(0xfff59e0b);
+      case VehicleType.bike:      return const Color(0xff10b981);
+      case VehicleType.auto:      return const Color(0xffa855f7);
+      case VehicleType.bus:       return const Color(0xffef4444);
+      case VehicleType.van:       return const Color(0xff06b6d4);
+      case VehicleType.ambulance: return const Color(0xffff4d4d);
+      case VehicleType.tractor:   return const Color(0xff84cc16);
+      default:                    return const Color(0xff3b82f6);
     }
   }
 
   Color get statusColor {
     if (!isOnline) return Colors.grey;
-    switch (status.toLowerCase()) {
-      case 'moving':
-      case 'running': return const Color(0xff10b981);
-      case 'idle':    return Colors.orangeAccent;
-      case 'parked':  return Colors.blueAccent;
-      case 'towing':  return Colors.orange;
-      default:        return Colors.white24;
+    switch (status) {
+      case VehicleStatus.moving:  return Colors.green;
+      case VehicleStatus.idle:    return Colors.orange;
+      case VehicleStatus.parked:  return Colors.blue;
+      case VehicleStatus.towing:  return Colors.deepOrange;
+      default:                    return Colors.grey;
     }
   }
 
   IconData get vehicleIcon {
-    switch (type.toLowerCase()) {
-      case 'car':       return Icons.directions_car_rounded;
-      case 'truck':     return Icons.local_shipping_rounded;
-      case 'bike':      return Icons.two_wheeler_rounded;
-      case 'auto':      return Icons.electric_rickshaw_rounded;
-      case 'bus':       return Icons.directions_bus_rounded;
-      case 'van':       return Icons.airport_shuttle_rounded;
-      case 'ambulance': return Icons.emergency_rounded;
-      case 'tractor':   return Icons.agriculture_rounded;
-      default:          return Icons.directions_car_rounded;
+    switch (type) {
+      case VehicleType.car:       return Icons.directions_car;
+      case VehicleType.truck:     return Icons.local_shipping;
+      case VehicleType.bike:      return Icons.two_wheeler;
+      case VehicleType.bus:       return Icons.directions_bus;
+      case VehicleType.ambulance: return Icons.local_hospital;
+      case VehicleType.van:       return Icons.airport_shuttle;
+      case VehicleType.auto:      return Icons.electric_rickshaw;
+      case VehicleType.tractor:   return Icons.agriculture;
+      default:                    return Icons.location_on;
     }
   }
 
-  Color get vehicleColor {
-    switch (type.toLowerCase()) {
-      case 'car':       return const Color(0xff3b82f6);
-      case 'truck':     return const Color(0xfff59e0b);
-      case 'bike':      return const Color(0xff10b981);
-      case 'auto':      return const Color(0xffa855f7);
-      case 'bus':       return const Color(0xffef4444);
-      case 'van':       return const Color(0xff06b6d4);
-      case 'ambulance': return const Color(0xffff4d4d);
-      case 'tractor':   return const Color(0xff84cc16);
-      default:          return const Color(0xff3b82f6);
-    }
+  // ── FROM MAP ───────────────────────────────────────────────────────────────
+  // ✅ Backend toJSON sends 'lat'/'lng' already resolved to the best coords.
+  // We read those directly — no client-side coord resolution needed.
+  factory VehicleModel.fromMap(Map<String, dynamic> data) {
+    final lat   = _toDouble(data['lat']);
+    final lng   = _toDouble(data['lng']);
+    final speed = _toDouble(data['speed']) ?? 0.0;
+
+    final lklRaw = data['lastKnownLocation'];
+    final LastKnownLocation? lkl = (lklRaw is Map<String, dynamic>)
+        ? LastKnownLocation.fromMap(lklRaw)
+        : null;
+
+    return VehicleModel(
+      id:         _str(data, 'id') ?? _str(data, '_id') ??
+                  DateTime.now().millisecondsSinceEpoch.toString(),
+      name:       _str(data, 'name')        ?? 'Vehicle',
+      type:       _parseType(data['type']),
+      lat:        lat,
+      lng:        lng,
+      speed:      speed,
+      fuel:       _toDouble(data['fuel'])    ?? 100,
+      heading:    _toDouble(data['heading']) ?? 0,
+      status:     _parseStatus(data['status'], speed),
+      lastUpdate: _parseTime(data['lastUpdate']),
+      vehicleReg: _str(data, 'vehicleReg'),
+      pocName:    _str(data, 'driverName')  ?? _str(data, 'pocName'),
+      pocContact: _str(data, 'driverPhone') ?? _str(data, 'pocContact'),
+      batteryLevel:      _toDouble(data['battery'] ?? data['batteryLevel']),
+      gpsSignal:         _toBool(data['gps'] ?? data['gpsSignal']) ?? true,
+      location:          _str(data, 'location'),
+      isLive:            _toBool(data['isLive'])   ?? false,
+      isOnline:          _toBool(data['isOnline']) ?? false,
+      lastOnlineAt:      _parseTime2(data['lastOnlineAt']),
+      offlineDuration:   _str(data, 'offlineDuration'),
+      lastKnownLocation: lkl,
+      // ✅ Read backend-resolved fields directly
+      formattedLocationStr: _str(data, 'formattedLocation'),
+      lastGpsTime:          _parseTime2(data['lastGpsTime']),
+    );
   }
 
-  String get vehicleTypeLabel {
-    switch (type.toLowerCase()) {
-      case 'car':       return 'Car';
-      case 'truck':     return 'Truck';
-      case 'bike':      return 'Bike';
-      case 'auto':      return 'Auto';
-      case 'bus':       return 'Bus';
-      case 'van':       return 'Van';
-      case 'ambulance': return 'Ambulance';
-      case 'tractor':   return 'Tractor';
-      default:          return type.capitalize();
-    }
+  // ── TO MAP ─────────────────────────────────────────────────────────────────
+  Map<String, dynamic> toMap() => {
+    'id':                id,
+    'name':              name,
+    'type':              type.name,
+    'lat':               lat,
+    'lng':               lng,
+    'speed':             speed,
+    'fuel':              fuel,
+    'heading':           heading,
+    'status':            status.name,
+    'lastUpdate':        lastUpdate.toIso8601String(),
+    'vehicleReg':        vehicleReg,
+    'pocName':           pocName,
+    'pocContact':        pocContact,
+    'batteryLevel':      batteryLevel,
+    'gpsSignal':         gpsSignal,
+    'location':          location,
+    'isLive':            isLive,
+    'isOnline':          isOnline,
+    'lastOnlineAt':      lastOnlineAt?.toIso8601String(),
+    'offlineDuration':   offlineDuration,
+    'lastKnownLocation': lastKnownLocation?.toMap(),
+    'formattedLocation': formattedLocationStr,
+    'lastGpsTime':       lastGpsTime?.toIso8601String(),
+  };
+
+  // ── COPYWITH ───────────────────────────────────────────────────────────────
+  VehicleModel copyWith({
+    double?            lat,
+    double?            lng,
+    double?            speed,
+    double?            heading,
+    VehicleStatus?     status,
+    DateTime?          lastUpdate,
+    bool?              isLive,
+    bool?              isOnline,
+    String?            vehicleReg,
+    String?            name,
+    bool?              gpsSignal,
+    String?            location,
+    double?            fuel,
+    double?            batteryLevel,
+    DateTime?          lastOnlineAt,
+    String?            offlineDuration,
+    LastKnownLocation? lastKnownLocation,
+    String?            formattedLocationStr,
+    DateTime?          lastGpsTime,
+  }) => VehicleModel(
+    id:                  id,
+    name:                name               ?? this.name,
+    type:                type,
+    lat:                 lat                ?? this.lat,
+    lng:                 lng                ?? this.lng,
+    speed:               speed              ?? this.speed,
+    fuel:                fuel               ?? this.fuel,
+    heading:             heading            ?? this.heading,
+    status:              status             ?? this.status,
+    lastUpdate:          lastUpdate         ?? this.lastUpdate,
+    vehicleReg:          vehicleReg         ?? this.vehicleReg,
+    pocName:             pocName,
+    pocContact:          pocContact,
+    batteryLevel:        batteryLevel       ?? this.batteryLevel,
+    gpsSignal:           gpsSignal          ?? this.gpsSignal,
+    location:            location           ?? this.location,
+    isLive:              isLive             ?? this.isLive,
+    isOnline:            isOnline           ?? this.isOnline,
+    lastOnlineAt:        lastOnlineAt       ?? this.lastOnlineAt,
+    offlineDuration:     offlineDuration    ?? this.offlineDuration,
+    lastKnownLocation:   lastKnownLocation  ?? this.lastKnownLocation,
+    formattedLocationStr: formattedLocationStr ?? this.formattedLocationStr,
+    lastGpsTime:         lastGpsTime        ?? this.lastGpsTime,
+  );
+
+  // ── HELPERS ────────────────────────────────────────────────────────────────
+  static String? _str(Map m, String k) {
+    final v = m[k];
+    if (v == null) return null;
+    final s = v.toString().trim();
+    return s.isEmpty ? null : s;
   }
 
-  /// True if device sent data within last 5 minutes
-  bool get isOnline => DateTime.now().difference(lastUpdate).inMinutes < 5;
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // PRIVATE HELPERS
-  // ─────────────────────────────────────────────────────────────────────────
-
-  static String _parseVehicleType(dynamic t) {
-    final s = t.toString().toLowerCase();
-    if (s.contains('bike') || s.contains('two') || s.contains('motor'))
-      return 'bike';
-    if (s.contains('truck') || s.contains('lorry') || s.contains('heavy'))
-      return 'truck';
-    if (s.contains('bus') || s.contains('coach'))   return 'bus';
-    if (s.contains('van') || s.contains('tempo'))   return 'van';
-    if (s.contains('ambu'))                         return 'ambulance';
-    if (s.contains('tractor') || s.contains('agri'))return 'tractor';
-    if (s.contains('auto') || s.contains('rickshaw'))return 'auto';
-    return 'car';
+  static double? _toDouble(dynamic v) {
+    if (v == null) return null;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString());
   }
 
-  static String _parseStatus(Map<String, dynamic> data) {
-    if (data['status'] != null) {
-      final s = data['status'].toString().toLowerCase();
-      if (s.contains('mov') || s.contains('run')) return 'moving';
-      if (s.contains('park'))                      return 'parked';
-      if (s.contains('idle') || s.contains('stop')) return 'idle';
-      if (s.contains('off'))                       return 'offline';
-      if (s.contains('tow'))                       return 'towing';
-    }
-    final spd = (data['speed'] ?? 0.0).toDouble();
-    if (spd > 2) return 'moving';
-    return 'idle';
+  static bool? _toBool(dynamic v) {
+    if (v == null) return null;
+    if (v is bool) return v;
+    return v.toString().toLowerCase() == 'true';
   }
 
-  static DateTime _parseDateTime(dynamic value) {
-    if (value == null) return DateTime.now();
-    try {
-      if (value is DateTime) return value;
-      if (value is String)   return DateTime.tryParse(value) ?? DateTime.now();
-      if (value is int)
-        return DateTime.fromMillisecondsSinceEpoch(value);
-    } catch (_) {}
-    return DateTime.now();
+  static DateTime? _parseTime2(dynamic v) {
+    try { return v == null ? null : DateTime.parse(v.toString()).toUtc(); }
+    catch (_) { return null; }
   }
-}
 
-extension StringExtension on String {
-  String capitalize() {
-    if (isEmpty) return this;
-    return '${this[0].toUpperCase()}${substring(1).toLowerCase()}';
+  static DateTime _parseTime(dynamic v) =>
+      _parseTime2(v) ?? DateTime.now().toUtc();
+
+  static VehicleType _parseType(dynamic v) {
+    final s = v?.toString().toLowerCase() ?? '';
+    if (s.contains('truck'))     return VehicleType.truck;
+    if (s.contains('bike'))      return VehicleType.bike;
+    if (s.contains('bus'))       return VehicleType.bus;
+    if (s.contains('van'))       return VehicleType.van;
+    if (s.contains('auto'))      return VehicleType.auto;
+    if (s.contains('tractor'))   return VehicleType.tractor;
+    if (s.contains('ambulance')) return VehicleType.ambulance;
+    return VehicleType.car;
+  }
+
+  static VehicleStatus _parseStatus(dynamic v, double speed) {
+    final s = v?.toString().toLowerCase() ?? '';
+    if (s.contains('offline')) return VehicleStatus.offline;
+    if (s.contains('park'))    return VehicleStatus.parked;
+    if (s.contains('tow'))     return VehicleStatus.towing;
+    if (s.contains('idle'))    return VehicleStatus.idle;
+    if (speed > 5)             return VehicleStatus.moving;
+    return VehicleStatus.idle;
   }
 }
