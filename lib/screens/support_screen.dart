@@ -6,18 +6,11 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:http/http.dart' as http;
+import 'package:provider/provider.dart';
 
 import '../config/server_config.dart';
-
-// ── Brand Colors ──────────────────────────────────────────────────────────────
-const _bgDark        = Color(0xff060610);
-const _cardDark      = Color(0xff0d0d1f);
-const _cardMid       = Color(0xff13132a);
-const _accentBlue    = Color(0xff4f8ef7);
-const _accentPurple  = Color(0xff7c5ff5);
-const _statusGreen   = Color(0xff00e5a0);
-const _statusRed     = Color(0xffff4f6a);
-const _whatsappGreen = Color(0xff25D366);
+import '../providers/app_settings_provider.dart';
+import 'alerts_screen.dart'; // ← import AlertsScreen
 
 // ── Support Contact ───────────────────────────────────────────────────────────
 const _kSupportPhone        = '7419400817';
@@ -25,6 +18,13 @@ const _kSupportPhoneDisplay = '+91 74194 00817';
 const _kSupportEmail        = 'nviqbharat@gmail.com';
 const _kCompanyName         = 'NVIQ Bharat';
 const _kWhatsAppNumber      = '917419400817';
+
+// ── Fixed Brand Accents (theme-independent) ───────────────────────────────────
+const _accentBlue    = Color(0xff4f8ef7);
+const _accentPurple  = Color(0xff7c5ff5);
+const _statusGreen   = Color(0xff00e5a0);
+const _statusRed     = Color(0xffff4f6a);
+const _whatsappGreen = Color(0xff25D366);
 
 // ── Issue Category Model ──────────────────────────────────────────────────────
 class IssueCategory {
@@ -207,6 +207,10 @@ final List<IssueCategory> kIssueCategories = [
   ),
 ];
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// SupportScreen
+// ═══════════════════════════════════════════════════════════════════════════════
+
 class SupportScreen extends StatefulWidget {
   const SupportScreen({super.key});
   @override
@@ -254,6 +258,21 @@ class _SupportScreenState extends State<SupportScreen>
     super.dispose();
   }
 
+  // ── Back Navigation → always go to AlertsScreen ──────────────────────────
+  void _navigateBack() {
+    // If there's a previous route in the stack, pop back to it.
+    // This preserves the AlertsScreen state (scroll position, tabs, etc.)
+    // rather than pushing a brand-new instance on top.
+    if (Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    } else {
+      // Fallback: no history — push AlertsScreen as a fresh destination.
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const AlertsScreen()),
+      );
+    }
+  }
+
   // ── Submit Ticket ─────────────────────────────────────────────────────────
   Future<void> _submitTicket() async {
     FocusScope.of(context).unfocus();
@@ -284,16 +303,18 @@ class _SupportScreenState extends State<SupportScreen>
           'ngrok-skip-browser-warning': 'true',
         },
         body: jsonEncode({
-          'issueCategory': _selectedCategory!.label,
+          'issueCategory':    _selectedCategory!.label,
           'issueSubCategory': _selectedSubIssue,
-          'priority':      'Medium',
-          'vehicleId':     _vehicleCtrl.text.trim(),
-          'description':   _descriptionCtrl.text.trim(),
-          'userName':      _nameCtrl.text.trim().isNotEmpty
-                             ? _nameCtrl.text.trim() : 'App User',
-          'userPhone':     _phoneCtrl.text.trim().isNotEmpty
-                             ? _phoneCtrl.text.trim() : null,
-          'timestamp':     DateTime.now().toIso8601String(),
+          'priority':         'Medium',
+          'vehicleId':        _vehicleCtrl.text.trim(),
+          'description':      _descriptionCtrl.text.trim(),
+          'userName':         _nameCtrl.text.trim().isNotEmpty
+                                ? _nameCtrl.text.trim()
+                                : 'App User',
+          'userPhone':        _phoneCtrl.text.trim().isNotEmpty
+                                ? _phoneCtrl.text.trim()
+                                : null,
+          'timestamp':        DateTime.now().toIso8601String(),
         }),
       ).timeout(const Duration(seconds: 60));
 
@@ -301,10 +322,10 @@ class _SupportScreenState extends State<SupportScreen>
 
       if ((response.statusCode == 200 || response.statusCode == 201) &&
           body['success'] == true) {
-        final ticketId      = (body['ticketId']     ?? 'TKT-${DateTime.now().millisecondsSinceEpoch}') as String;
-        final sla           = (body['slaResponse']  ?? '24 hours') as String;
-        final waNotified    = body['whatsappSent']  == true;
-        final emailNotified = body['emailSent']     == true;
+        final ticketId      = (body['ticketId']    ?? 'TKT-${DateTime.now().millisecondsSinceEpoch}') as String;
+        final sla           = (body['slaResponse'] ?? '24 hours') as String;
+        final waNotified    = body['whatsappSent'] == true;
+        final emailNotified = body['emailSent']    == true;
 
         if (!mounted) return;
         setState(() {
@@ -361,7 +382,7 @@ class _SupportScreenState extends State<SupportScreen>
   }
 
   // ── Issue Picker Bottom Sheet ─────────────────────────────────────────────
-  void _openIssuePicker() {
+  void _openIssuePicker(AppColorScheme c) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -369,6 +390,7 @@ class _SupportScreenState extends State<SupportScreen>
       builder: (_) => _IssueCategorySheet(
         selectedCategory: _selectedCategory,
         selectedSubIssue: _selectedSubIssue,
+        c: c,
         onSelected: (category, subIssue) {
           setState(() {
             _selectedCategory = category;
@@ -382,11 +404,12 @@ class _SupportScreenState extends State<SupportScreen>
   // ── Dialogs ───────────────────────────────────────────────────────────────
   void _showSuccessDialog(
       String ticketId, String sla, bool waNotified, bool emailNotified) {
+    final c = AppColors.of(context);
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (_) => Dialog(
-        backgroundColor: _cardDark,
+        backgroundColor: c.card,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -398,12 +421,14 @@ class _SupportScreenState extends State<SupportScreen>
                 shape: BoxShape.circle,
                 border: Border.all(color: _statusGreen.withOpacity(0.4), width: 2),
               ),
-              child: const Icon(Icons.check_circle_rounded, color: _statusGreen, size: 40),
+              child: const Icon(Icons.check_circle_rounded,
+                  color: _statusGreen, size: 40),
             ).animate().scale(duration: 500.ms, curve: Curves.elasticOut),
 
             const SizedBox(height: 20),
             Text('Ticket Submitted!',
-                style: GoogleFonts.rajdhani(color: Colors.white, fontSize: 22,
+                style: GoogleFonts.rajdhani(
+                    color: c.textPrimary, fontSize: 22,
                     fontWeight: FontWeight.w800)),
             const SizedBox(height: 8),
 
@@ -421,7 +446,8 @@ class _SupportScreenState extends State<SupportScreen>
                 ),
                 child: Row(mainAxisSize: MainAxisSize.min, children: [
                   Text(ticketId, style: GoogleFonts.orbitron(
-                      color: _accentBlue, fontSize: 13, fontWeight: FontWeight.w700)),
+                      color: _accentBlue, fontSize: 13,
+                      fontWeight: FontWeight.w700)),
                   const SizedBox(width: 8),
                   const Icon(Icons.copy_rounded, color: _accentBlue, size: 14),
                 ]),
@@ -430,9 +456,11 @@ class _SupportScreenState extends State<SupportScreen>
 
             const SizedBox(height: 16),
             Text('Our team will respond within',
-                style: GoogleFonts.rajdhani(color: Colors.white54, fontSize: 13)),
-            Text(sla, style: GoogleFonts.rajdhani(
-                color: _statusGreen, fontSize: 20, fontWeight: FontWeight.w800)),
+                style: GoogleFonts.rajdhani(color: c.textMuted, fontSize: 13)),
+            Text(sla,
+                style: GoogleFonts.rajdhani(
+                    color: _statusGreen, fontSize: 20,
+                    fontWeight: FontWeight.w800)),
             const SizedBox(height: 16),
 
             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
@@ -455,13 +483,16 @@ class _SupportScreenState extends State<SupportScreen>
                         'Hello NVIQ Bharat, I raised ticket: $ticketId. Please assist me.',
                   );
                 },
-                icon: const Icon(Icons.chat_bubble_rounded, color: _whatsappGreen, size: 18),
+                icon: const Icon(Icons.chat_bubble_rounded,
+                    color: _whatsappGreen, size: 18),
                 label: Text('Follow up on WhatsApp',
                     style: GoogleFonts.rajdhani(
-                        color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700)),
+                        color: c.textPrimary, fontSize: 14,
+                        fontWeight: FontWeight.w700)),
                 style: OutlinedButton.styleFrom(
                   side: const BorderSide(color: _whatsappGreen),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12)),
                   padding: const EdgeInsets.symmetric(vertical: 12),
                 ),
               ),
@@ -471,7 +502,8 @@ class _SupportScreenState extends State<SupportScreen>
             TextButton(
               onPressed: () => Navigator.pop(context),
               child: Text('Close',
-                  style: GoogleFonts.rajdhani(color: Colors.white38, fontSize: 14)),
+                  style: GoogleFonts.rajdhani(
+                      color: c.textMuted, fontSize: 14)),
             ),
           ]),
         ),
@@ -488,19 +520,24 @@ class _SupportScreenState extends State<SupportScreen>
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
-        color: sent ? color.withOpacity(0.12) : Colors.white.withOpacity(0.05),
+        color: sent
+            ? color.withOpacity(0.12)
+            : Colors.grey.withOpacity(0.10),
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: sent ? color.withOpacity(0.4) : Colors.white12),
+        border: Border.all(
+            color: sent ? color.withOpacity(0.4) : Colors.grey.withOpacity(0.2)),
       ),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(icon, color: sent ? color : Colors.white24, size: 14),
+        Icon(icon,
+            color: sent ? color : Colors.grey.withOpacity(0.4), size: 14),
         const SizedBox(width: 4),
-        Text(label, style: TextStyle(
-            color: sent ? color : Colors.white24,
-            fontSize: 11, fontWeight: FontWeight.w700)),
+        Text(label,
+            style: TextStyle(
+                color: sent ? color : Colors.grey.withOpacity(0.4),
+                fontSize: 11, fontWeight: FontWeight.w700)),
         const SizedBox(width: 4),
         Icon(sent ? Icons.check_circle_rounded : Icons.cancel_rounded,
-            color: sent ? color : Colors.white24, size: 12),
+            color: sent ? color : Colors.grey.withOpacity(0.4), size: 12),
       ]),
     );
   }
@@ -508,7 +545,9 @@ class _SupportScreenState extends State<SupportScreen>
   void _showSnack(String msg, {bool isError = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(msg, style: GoogleFonts.rajdhani(fontSize: 14, fontWeight: FontWeight.w600)),
+      content: Text(msg,
+          style: GoogleFonts.rajdhani(
+              fontSize: 14, fontWeight: FontWeight.w600)),
       backgroundColor: isError ? _statusRed : _statusGreen,
       behavior: SnackBarBehavior.floating,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -519,163 +558,194 @@ class _SupportScreenState extends State<SupportScreen>
   // ── BUILD ─────────────────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: _bgDark,
-      body: CustomScrollView(
-        controller: _scrollCtrl,
-        physics: const BouncingScrollPhysics(),
-        slivers: [
-          // ── APP BAR ─────────────────────────────────────────────────────
-          SliverAppBar(
-            expandedHeight: 120,
-            floating: false,
-            pinned: true,
-            backgroundColor: _cardDark,
-            leading: GestureDetector(
-              onTap: () => Navigator.pop(context),
-              child: Container(
-                margin: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.07),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.white12),
-                ),
-                child: const Icon(Icons.arrow_back_ios_new_rounded,
-                    color: Colors.white, size: 16),
-              ),
-            ),
-            actions: [
-              GestureDetector(
-                onTap: _callSupport,
+    final c = AppColors.of(context);
+
+    // Intercept Android hardware back button as well
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _navigateBack();
+      },
+      child: Scaffold(
+        backgroundColor: c.bg,
+        body: CustomScrollView(
+          controller: _scrollCtrl,
+          physics: const BouncingScrollPhysics(),
+          slivers: [
+
+            // ── APP BAR ─────────────────────────────────────────────────────
+            SliverAppBar(
+              expandedHeight: 120,
+              floating: false,
+              pinned: true,
+              backgroundColor: c.card,
+              surfaceTintColor: Colors.transparent,
+              // Disable the default back button so we control it ourselves
+              automaticallyImplyLeading: false,
+              leading: GestureDetector(
+                onTap: _navigateBack, // ← always goes to AlertsScreen
                 child: Container(
-                  margin: const EdgeInsets.fromLTRB(0, 8, 6, 8),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                  margin: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
-                    color: _statusGreen.withOpacity(0.15),
+                    color: c.cardMid,
                     borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: _statusGreen.withOpacity(0.4)),
+                    border: Border.all(color: c.border),
                   ),
-                  child: Row(children: [
-                    AnimatedBuilder(
-                      animation: _pulseCtrl,
-                      builder: (_, __) => Container(
-                        width: 6, height: 6,
-                        decoration: BoxDecoration(
-                          color: _statusGreen.withOpacity(0.5 + 0.5 * _pulseCtrl.value),
-                          shape: BoxShape.circle,
-                        ),
-                      ),
+                  child: Icon(Icons.arrow_back_ios_new_rounded,
+                      color: c.textPrimary, size: 16),
+                ),
+              ),
+              actions: [
+                GestureDetector(
+                  onTap: _callSupport,
+                  child: Container(
+                    margin: const EdgeInsets.fromLTRB(0, 8, 6, 8),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: _statusGreen.withOpacity(0.15),
+                      borderRadius: BorderRadius.circular(12),
+                      border:
+                          Border.all(color: _statusGreen.withOpacity(0.4)),
                     ),
-                    const SizedBox(width: 6),
-                    Text('Call Now', style: GoogleFonts.rajdhani(
-                        color: _statusGreen, fontSize: 12, fontWeight: FontWeight.w700)),
-                  ]),
-                ),
-              ),
-              GestureDetector(
-                onTap: () => _openWhatsApp(),
-                child: Container(
-                  margin: const EdgeInsets.fromLTRB(0, 8, 12, 8),
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: _whatsappGreen.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: _whatsappGreen.withOpacity(0.4)),
-                  ),
-                  child: const Icon(Icons.chat_bubble_rounded, color: _whatsappGreen, size: 18),
-                ),
-              ),
-            ],
-            flexibleSpace: FlexibleSpaceBar(
-              background: Container(
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [Color(0xff0d0d1f), Color(0xff13132a)],
-                  ),
-                ),
-                child: SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 44, 20, 0),
                     child: Row(children: [
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(colors: [_accentBlue, _accentPurple]),
-                          borderRadius: BorderRadius.circular(14),
-                          boxShadow: [BoxShadow(color: _accentBlue.withOpacity(0.3), blurRadius: 16)],
+                      AnimatedBuilder(
+                        animation: _pulseCtrl,
+                        builder: (_, __) => Container(
+                          width: 6, height: 6,
+                          decoration: BoxDecoration(
+                            color: _statusGreen
+                                .withOpacity(0.5 + 0.5 * _pulseCtrl.value),
+                            shape: BoxShape.circle,
+                          ),
                         ),
-                        child: const Icon(Icons.support_agent_rounded, color: Colors.white, size: 22),
                       ),
-                      const SizedBox(width: 14),
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('Support Center', style: GoogleFonts.rajdhani(
-                              color: Colors.white, fontSize: 20,
-                              fontWeight: FontWeight.w800, letterSpacing: 0.5)),
-                          Text(_kSupportPhoneDisplay, style: GoogleFonts.rajdhani(
-                              color: _accentBlue, fontSize: 13)),
-                        ],
-                      ),
+                      const SizedBox(width: 6),
+                      Text('Call Now',
+                          style: GoogleFonts.rajdhani(
+                              color: _statusGreen,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700)),
                     ]),
                   ),
                 ),
-              ),
-            ),
-          ),
-
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Form(
-                key: _formKey,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-
-                    // ── AGENT STATUS ─────────────────────────────────────
-                    _buildAgentStatus(),
-                    const SizedBox(height: 20),
-
-                    // ── QUICK CONTACTS ───────────────────────────────────
-                    _buildSectionTitle('Quick Contact'),
-                    const SizedBox(height: 12),
-                    _buildQuickContacts(),
-                    const SizedBox(height: 24),
-
-                    // ── TICKET FORM ──────────────────────────────────────
-                    _buildSectionTitle('Raise Support Ticket'),
-                    const SizedBox(height: 4),
-                    Text('Our team at $_kSupportEmail will respond immediately.',
-                        style: GoogleFonts.rajdhani(color: Colors.white38, fontSize: 12)),
-                    const SizedBox(height: 16),
-
-                    if (_errorMessage != null) ...[
-                      _buildErrorBanner(),
-                      const SizedBox(height: 12),
-                    ],
-
-                    _buildTicketForm(),
-                    const SizedBox(height: 80),
-                  ],
+                GestureDetector(
+                  onTap: () => _openWhatsApp(),
+                  child: Container(
+                    margin: const EdgeInsets.fromLTRB(0, 8, 12, 8),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: _whatsappGreen.withOpacity(0.15),
+                      borderRadius: BorderRadius.circular(12),
+                      border:
+                          Border.all(color: _whatsappGreen.withOpacity(0.4)),
+                    ),
+                    child: const Icon(Icons.chat_bubble_rounded,
+                        color: _whatsappGreen, size: 18),
+                  ),
+                ),
+              ],
+              flexibleSpace: FlexibleSpaceBar(
+                background: Container(
+                  color: c.card,
+                  child: SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 44, 20, 0),
+                      child: Row(children: [
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                                colors: [_accentBlue, _accentPurple]),
+                            borderRadius: BorderRadius.circular(14),
+                            boxShadow: [
+                              BoxShadow(
+                                  color: _accentBlue.withOpacity(0.3),
+                                  blurRadius: 16)
+                            ],
+                          ),
+                          child: const Icon(Icons.support_agent_rounded,
+                              color: Colors.white, size: 22),
+                        ),
+                        const SizedBox(width: 14),
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Support Center',
+                                style: GoogleFonts.rajdhani(
+                                    color: c.textPrimary,
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0.5)),
+                            Text(_kSupportPhoneDisplay,
+                                style: GoogleFonts.rajdhani(
+                                    color: _accentBlue, fontSize: 13)),
+                          ],
+                        ),
+                      ]),
+                    ),
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Form(
+                  key: _formKey,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+
+                      // ── AGENT STATUS ─────────────────────────────────────
+                      _buildAgentStatus(c),
+                      const SizedBox(height: 20),
+
+                      // ── QUICK CONTACTS ───────────────────────────────────
+                      _buildSectionTitle('Quick Contact', c),
+                      const SizedBox(height: 12),
+                      _buildQuickContacts(c),
+                      const SizedBox(height: 24),
+
+                      // ── TICKET FORM ──────────────────────────────────────
+                      _buildSectionTitle('Raise Support Ticket', c),
+                      const SizedBox(height: 4),
+                      Text(
+                          'Our team at $_kSupportEmail will respond immediately.',
+                          style: GoogleFonts.rajdhani(
+                              color: c.textMuted, fontSize: 12)),
+                      const SizedBox(height: 16),
+
+                      if (_errorMessage != null) ...[
+                        _buildErrorBanner(c),
+                        const SizedBox(height: 12),
+                      ],
+
+                      _buildTicketForm(c),
+                      const SizedBox(height: 80),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 
   // ── Section Widgets ───────────────────────────────────────────────────────
-  Widget _buildSectionTitle(String title) => Text(title,
-      style: GoogleFonts.rajdhani(color: Colors.white, fontSize: 18,
-          fontWeight: FontWeight.w800, letterSpacing: 0.5));
 
-  Widget _buildAgentStatus() {
+  Widget _buildSectionTitle(String title, AppColorScheme c) => Text(title,
+      style: GoogleFonts.rajdhani(
+          color: c.textPrimary,
+          fontSize: 18,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 0.5));
+
+  Widget _buildAgentStatus(AppColorScheme c) {
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -689,14 +759,17 @@ class _SupportScreenState extends State<SupportScreen>
           builder: (_, __) => Container(
             width: 44, height: 44,
             decoration: BoxDecoration(
-              color: _statusGreen.withOpacity(0.1 + 0.05 * _pulseCtrl.value),
+              color: _statusGreen
+                  .withOpacity(0.10 + 0.05 * _pulseCtrl.value),
               shape: BoxShape.circle,
               border: Border.all(
-                color: _statusGreen.withOpacity(0.3 + 0.2 * _pulseCtrl.value),
+                color: _statusGreen
+                    .withOpacity(0.3 + 0.2 * _pulseCtrl.value),
                 width: 2,
               ),
             ),
-            child: const Icon(Icons.headset_mic_rounded, color: _statusGreen, size: 22),
+            child: const Icon(Icons.headset_mic_rounded,
+                color: _statusGreen, size: 22),
           ),
         ),
         const SizedBox(width: 14),
@@ -704,27 +777,38 @@ class _SupportScreenState extends State<SupportScreen>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Support Team Active', style: GoogleFonts.rajdhani(
-                  color: _statusGreen, fontSize: 15, fontWeight: FontWeight.w800)),
-              Text('$_kCompanyName · Fastest response guaranteed',
-                  style: GoogleFonts.rajdhani(color: Colors.white54, fontSize: 12)),
+              Text('Support Team Active',
+                  style: GoogleFonts.rajdhani(
+                      color: _statusGreen,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800)),
+              Text(
+                  '$_kCompanyName · Fastest response guaranteed',
+                  style: GoogleFonts.rajdhani(
+                      color: c.textMuted, fontSize: 12)),
             ],
           ),
         ),
         GestureDetector(
           onTap: () => _openWhatsApp(),
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            padding:
+                const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
             decoration: BoxDecoration(
               color: _whatsappGreen.withOpacity(0.15),
               borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: _whatsappGreen.withOpacity(0.4)),
+              border:
+                  Border.all(color: _whatsappGreen.withOpacity(0.4)),
             ),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
-              const Icon(Icons.chat_bubble_rounded, color: _whatsappGreen, size: 14),
+              const Icon(Icons.chat_bubble_rounded,
+                  color: _whatsappGreen, size: 14),
               const SizedBox(width: 4),
-              Text('Chat', style: GoogleFonts.rajdhani(
-                  color: _whatsappGreen, fontSize: 12, fontWeight: FontWeight.w800)),
+              Text('Chat',
+                  style: GoogleFonts.rajdhani(
+                      color: _whatsappGreen,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800)),
             ]),
           ),
         ),
@@ -732,7 +816,7 @@ class _SupportScreenState extends State<SupportScreen>
     ).animate().fadeIn(duration: 400.ms).slideY(begin: 0.1);
   }
 
-  Widget _buildQuickContacts() {
+  Widget _buildQuickContacts(AppColorScheme c) {
     final contacts = [
       {
         'icon':  Icons.phone_rounded,
@@ -758,13 +842,14 @@ class _SupportScreenState extends State<SupportScreen>
     ];
 
     return Row(
-      children: contacts.map((c) {
-        final color = c['color'] as Color;
+      children: contacts.map((contact) {
+        final color  = contact['color'] as Color;
+        final isLast = contact == contacts.last;
         return Expanded(
           child: GestureDetector(
-            onTap: c['onTap'] as VoidCallback,
+            onTap: contact['onTap'] as VoidCallback,
             child: Container(
-              margin: EdgeInsets.only(right: c == contacts.last ? 0 : 10),
+              margin: EdgeInsets.only(right: isLast ? 0 : 10),
               padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
               decoration: BoxDecoration(
                 color: color.withOpacity(0.08),
@@ -772,15 +857,17 @@ class _SupportScreenState extends State<SupportScreen>
                 border: Border.all(color: color.withOpacity(0.3)),
               ),
               child: Column(children: [
-                Icon(c['icon'] as IconData, color: color, size: 26),
+                Icon(contact['icon'] as IconData, color: color, size: 26),
                 const SizedBox(height: 8),
-                Text(c['label'] as String,
-                    style: const TextStyle(color: Colors.white, fontSize: 12,
+                Text(contact['label'] as String,
+                    style: TextStyle(
+                        color: c.textPrimary,
+                        fontSize: 12,
                         fontWeight: FontWeight.w700),
                     textAlign: TextAlign.center),
                 const SizedBox(height: 2),
-                Text(c['sub'] as String,
-                    style: const TextStyle(color: Colors.white38, fontSize: 9),
+                Text(contact['sub'] as String,
+                    style: TextStyle(color: c.textMuted, fontSize: 9),
                     textAlign: TextAlign.center,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
@@ -792,7 +879,7 @@ class _SupportScreenState extends State<SupportScreen>
     ).animate().fadeIn(delay: 150.ms);
   }
 
-  Widget _buildErrorBanner() {
+  Widget _buildErrorBanner(AppColorScheme c) {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -801,30 +888,35 @@ class _SupportScreenState extends State<SupportScreen>
         border: Border.all(color: _statusRed.withOpacity(0.3)),
       ),
       child: Row(children: [
-        const Icon(Icons.error_outline_rounded, color: _statusRed, size: 18),
+        const Icon(Icons.error_outline_rounded,
+            color: _statusRed, size: 18),
         const SizedBox(width: 8),
-        Expanded(child: Text(_errorMessage!,
-            style: GoogleFonts.rajdhani(color: _statusRed, fontSize: 13))),
+        Expanded(
+            child: Text(_errorMessage!,
+                style: GoogleFonts.rajdhani(
+                    color: _statusRed, fontSize: 13))),
         GestureDetector(
           onTap: () => setState(() => _errorMessage = null),
-          child: const Icon(Icons.close_rounded, color: _statusRed, size: 16),
+          child: const Icon(Icons.close_rounded,
+              color: _statusRed, size: 16),
         ),
       ]),
     );
   }
 
-  Widget _buildTicketForm() {
+  Widget _buildTicketForm(AppColorScheme c) {
     return Container(
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: _cardDark,
+        color: c.card,
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        border: Border.all(color: c.border),
       ),
       child: Column(children: [
 
         // Name
-        _field(ctrl: _nameCtrl, label: 'Your Name (optional)', icon: Icons.person_rounded),
+        _field(ctrl: _nameCtrl, label: 'Your Name (optional)',
+            icon: Icons.person_rounded, c: c),
         const SizedBox(height: 16),
 
         // Phone
@@ -832,13 +924,14 @@ class _SupportScreenState extends State<SupportScreen>
           ctrl: _phoneCtrl,
           label: 'Your Phone (optional)',
           icon: Icons.phone_rounded,
+          c: c,
           keyboardType: TextInputType.phone,
           inputFormatters: [FilteringTextInputFormatter.digitsOnly],
         ),
         const SizedBox(height: 16),
 
-        // ── ISSUE CATEGORY PICKER (two-step) ──────────────────────────
-        _buildIssueCategoryPicker(),
+        // ── ISSUE CATEGORY PICKER ─────────────────────────────────────
+        _buildIssueCategoryPicker(c),
         const SizedBox(height: 16),
 
         // Vehicle ID
@@ -846,11 +939,14 @@ class _SupportScreenState extends State<SupportScreen>
           ctrl: _vehicleCtrl,
           label: 'Vehicle ID / Registration *',
           icon: Icons.directions_car_rounded,
+          c: c,
           validator: (v) =>
               (v == null || v.trim().isEmpty)
                   ? 'Please enter Vehicle ID or Registration'
                   : null,
-          inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9\- ]'))],
+          inputFormatters: [
+            FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9\- ]'))
+          ],
         ),
         const SizedBox(height: 16),
 
@@ -859,10 +955,13 @@ class _SupportScreenState extends State<SupportScreen>
           ctrl: _descriptionCtrl,
           label: 'Describe your issue in detail *',
           icon: Icons.description_rounded,
+          c: c,
           maxLines: 5,
           validator: (v) {
-            if (v == null || v.trim().isEmpty) return 'Please describe your issue';
-            if (v.trim().length < 10) return 'Please provide more detail (min 10 chars)';
+            if (v == null || v.trim().isEmpty)
+              return 'Please describe your issue';
+            if (v.trim().length < 10)
+              return 'Please provide more detail (min 10 chars)';
             return null;
           },
         ),
@@ -877,15 +976,17 @@ class _SupportScreenState extends State<SupportScreen>
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.transparent,
               shadowColor: Colors.transparent,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16)),
               padding: EdgeInsets.zero,
             ),
             child: Ink(
               decoration: BoxDecoration(
                 gradient: _isSubmitting
                     ? null
-                    : const LinearGradient(colors: [_accentBlue, _accentPurple]),
-                color: _isSubmitting ? Colors.white12 : null,
+                    : const LinearGradient(
+                        colors: [_accentBlue, _accentPurple]),
+                color: _isSubmitting ? c.cardMid : null,
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Center(
@@ -893,21 +994,30 @@ class _SupportScreenState extends State<SupportScreen>
                     ? Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          const SizedBox(width: 18, height: 18,
-                              child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2)),
+                          SizedBox(
+                              width: 18, height: 18,
+                              child: CircularProgressIndicator(
+                                  color: c.textMuted, strokeWidth: 2)),
                           const SizedBox(width: 12),
-                          Text('Submitting…', style: GoogleFonts.rajdhani(
-                              color: Colors.white60, fontSize: 16, fontWeight: FontWeight.w700)),
+                          Text('Submitting…',
+                              style: GoogleFonts.rajdhani(
+                                  color: c.textMuted,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700)),
                         ],
                       )
                     : Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          const Icon(Icons.send_rounded, color: Colors.white, size: 20),
+                          const Icon(Icons.send_rounded,
+                              color: Colors.white, size: 20),
                           const SizedBox(width: 10),
-                          Text('SUBMIT TICKET', style: GoogleFonts.rajdhani(
-                              color: Colors.white, fontSize: 16,
-                              fontWeight: FontWeight.w800, letterSpacing: 1)),
+                          Text('SUBMIT TICKET',
+                              style: GoogleFonts.rajdhani(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 1)),
                         ],
                       ),
               ),
@@ -916,13 +1026,14 @@ class _SupportScreenState extends State<SupportScreen>
         ),
 
         const SizedBox(height: 12),
-
         Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-          const Icon(Icons.info_outline_rounded, color: Colors.white24, size: 13),
+          Icon(Icons.info_outline_rounded, color: c.textMuted, size: 13),
           const SizedBox(width: 6),
           Flexible(
-            child: Text('Or reach us directly at $_kSupportPhoneDisplay',
-                style: GoogleFonts.rajdhani(color: Colors.white30, fontSize: 11),
+            child: Text(
+                'Or reach us directly at $_kSupportPhoneDisplay',
+                style: GoogleFonts.rajdhani(
+                    color: c.textMuted, fontSize: 11),
                 textAlign: TextAlign.center),
           ),
         ]),
@@ -931,26 +1042,27 @@ class _SupportScreenState extends State<SupportScreen>
   }
 
   // ── Issue Category Picker Widget ──────────────────────────────────────────
-  Widget _buildIssueCategoryPicker() {
+  Widget _buildIssueCategoryPicker(AppColorScheme c) {
     final hasCategory = _selectedCategory != null;
     final hasSubIssue = _selectedSubIssue != null;
 
     return GestureDetector(
-      onTap: _openIssuePicker,
+      onTap: () => _openIssuePicker(c),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
 
           // Category Row
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+            padding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
             decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.05),
+              color: c.cardMid,
               borderRadius: BorderRadius.circular(14),
               border: Border.all(
                 color: hasCategory
                     ? _selectedCategory!.color.withOpacity(0.5)
-                    : Colors.white.withOpacity(0.12),
+                    : c.border,
               ),
             ),
             child: Row(children: [
@@ -959,12 +1071,16 @@ class _SupportScreenState extends State<SupportScreen>
                 decoration: BoxDecoration(
                   color: hasCategory
                       ? _selectedCategory!.color.withOpacity(0.15)
-                      : Colors.white.withOpacity(0.07),
+                      : c.cardMid,
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Icon(
-                  hasCategory ? _selectedCategory!.icon : Icons.category_rounded,
-                  color: hasCategory ? _selectedCategory!.color : Colors.white38,
+                  hasCategory
+                      ? _selectedCategory!.icon
+                      : Icons.category_rounded,
+                  color: hasCategory
+                      ? _selectedCategory!.color
+                      : c.textMuted,
                   size: 18,
                 ),
               ),
@@ -974,21 +1090,30 @@ class _SupportScreenState extends State<SupportScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text('Issue Category *',
-                        style: const TextStyle(color: Colors.white38, fontSize: 11)),
+                        style: TextStyle(
+                            color: c.textMuted, fontSize: 11)),
                     const SizedBox(height: 2),
                     Text(
-                      hasCategory ? _selectedCategory!.label : 'Select a category',
+                      hasCategory
+                          ? _selectedCategory!.label
+                          : 'Select a category',
                       style: TextStyle(
-                        color: hasCategory ? Colors.white : Colors.white38,
+                        color: hasCategory
+                            ? c.textPrimary
+                            : c.textMuted,
                         fontSize: 14,
-                        fontWeight: hasCategory ? FontWeight.w600 : FontWeight.w400,
+                        fontWeight: hasCategory
+                            ? FontWeight.w600
+                            : FontWeight.w400,
                       ),
                     ),
                   ],
                 ),
               ),
               Icon(Icons.expand_more_rounded,
-                  color: hasCategory ? _selectedCategory!.color : Colors.white24,
+                  color: hasCategory
+                      ? _selectedCategory!.color
+                      : c.textMuted,
                   size: 22),
             ]),
           ),
@@ -997,14 +1122,15 @@ class _SupportScreenState extends State<SupportScreen>
           if (hasCategory) ...[
             const SizedBox(height: 8),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              padding: const EdgeInsets.symmetric(
+                  horizontal: 14, vertical: 12),
               decoration: BoxDecoration(
                 color: _selectedCategory!.color.withOpacity(0.06),
                 borderRadius: BorderRadius.circular(14),
                 border: Border.all(
                   color: hasSubIssue
                       ? _selectedCategory!.color.withOpacity(0.5)
-                      : Colors.white.withOpacity(0.10),
+                      : c.border,
                 ),
               ),
               child: Row(children: [
@@ -1012,26 +1138,34 @@ class _SupportScreenState extends State<SupportScreen>
                   hasSubIssue
                       ? Icons.check_circle_rounded
                       : Icons.subdirectory_arrow_right_rounded,
-                  color: hasSubIssue ? _selectedCategory!.color : Colors.white24,
+                  color: hasSubIssue
+                      ? _selectedCategory!.color
+                      : c.textMuted,
                   size: 18,
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    hasSubIssue ? _selectedSubIssue! : 'Tap to choose specific issue',
+                    hasSubIssue
+                        ? _selectedSubIssue!
+                        : 'Tap to choose specific issue',
                     style: TextStyle(
-                      color: hasSubIssue ? Colors.white : Colors.white38,
+                      color: hasSubIssue ? c.textPrimary : c.textMuted,
                       fontSize: 13,
-                      fontWeight: hasSubIssue ? FontWeight.w600 : FontWeight.w400,
+                      fontWeight: hasSubIssue
+                          ? FontWeight.w600
+                          : FontWeight.w400,
                     ),
                   ),
                 ),
                 if (hasSubIssue)
                   GestureDetector(
-                    onTap: () => setState(() => _selectedSubIssue = null),
-                    child: Container(
+                    onTap: () =>
+                        setState(() => _selectedSubIssue = null),
+                    child: Padding(
                       padding: const EdgeInsets.all(4),
-                      child: const Icon(Icons.close_rounded, color: Colors.white30, size: 14),
+                      child: Icon(Icons.close_rounded,
+                          color: c.textMuted, size: 14),
                     ),
                   ),
               ]),
@@ -1042,11 +1176,12 @@ class _SupportScreenState extends State<SupportScreen>
     );
   }
 
-  // ── Field Helpers ─────────────────────────────────────────────────────────
+  // ── Field Helper ──────────────────────────────────────────────────────────
   Widget _field({
     required TextEditingController ctrl,
     required String label,
     required IconData icon,
+    required AppColorScheme c,
     int maxLines = 1,
     TextInputType? keyboardType,
     List<TextInputFormatter>? inputFormatters,
@@ -1058,20 +1193,22 @@ class _SupportScreenState extends State<SupportScreen>
       keyboardType: keyboardType,
       inputFormatters: inputFormatters,
       validator: validator,
-      style: const TextStyle(color: Colors.white, fontSize: 14),
+      style: TextStyle(color: c.textPrimary, fontSize: 14),
       decoration: InputDecoration(
         labelText: label,
-        labelStyle: const TextStyle(color: Colors.white38, fontSize: 13),
-        prefixIcon: Icon(icon, color: _accentBlue.withOpacity(0.7), size: 20),
+        labelStyle: TextStyle(color: c.textMuted, fontSize: 13),
+        prefixIcon: Icon(icon,
+            color: _accentBlue.withOpacity(0.7), size: 20),
         filled: true,
-        fillColor: Colors.white.withOpacity(0.05),
+        fillColor: c.cardMid,
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
-          borderSide: BorderSide(color: Colors.white.withOpacity(0.12)),
+          borderSide: BorderSide(color: c.border),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
-          borderSide: const BorderSide(color: _accentBlue, width: 1.5),
+          borderSide:
+              const BorderSide(color: _accentBlue, width: 1.5),
         ),
         errorBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
@@ -1079,9 +1216,11 @@ class _SupportScreenState extends State<SupportScreen>
         ),
         focusedErrorBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
-          borderSide: const BorderSide(color: _statusRed, width: 1.5),
+          borderSide:
+              const BorderSide(color: _statusRed, width: 1.5),
         ),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+        contentPadding: const EdgeInsets.symmetric(
+            horizontal: 18, vertical: 16),
       ),
     );
   }
@@ -1094,11 +1233,13 @@ class _SupportScreenState extends State<SupportScreen>
 class _IssueCategorySheet extends StatefulWidget {
   final IssueCategory? selectedCategory;
   final String? selectedSubIssue;
+  final AppColorScheme c;
   final void Function(IssueCategory category, String subIssue) onSelected;
 
   const _IssueCategorySheet({
     required this.selectedCategory,
     required this.selectedSubIssue,
+    required this.c,
     required this.onSelected,
   });
 
@@ -1113,7 +1254,6 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
   @override
   void initState() {
     super.initState();
-    // If category was already selected, start on sub-issue step
     if (widget.selectedCategory != null) {
       _hoveredCategory = widget.selectedCategory;
       _showSubIssues   = true;
@@ -1132,38 +1272,36 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
     Navigator.pop(context);
   }
 
-  void _goBack() {
-    setState(() {
-      _showSubIssues = false;
-    });
-  }
+  void _goBack() => setState(() => _showSubIssues = false);
 
   @override
   Widget build(BuildContext context) {
+    final c = widget.c;
+
     return Container(
       constraints: BoxConstraints(
-        maxHeight: MediaQuery.of(context).size.height * 0.82,
-      ),
-      decoration: const BoxDecoration(
-        color: Color(0xff0d0d1f),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+          maxHeight: MediaQuery.of(context).size.height * 0.82),
+      decoration: BoxDecoration(
+        color: c.card,
+        borderRadius:
+            const BorderRadius.vertical(top: Radius.circular(28)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
 
-          // ── Handle ──────────────────────────────────────────────────────
+          // ── Handle ──────────────────────────────────────────────────
           const SizedBox(height: 12),
           Container(
             width: 40, height: 4,
             decoration: BoxDecoration(
-              color: Colors.white12,
+              color: c.border,
               borderRadius: BorderRadius.circular(2),
             ),
           ),
           const SizedBox(height: 16),
 
-          // ── Header ──────────────────────────────────────────────────────
+          // ── Header ──────────────────────────────────────────────────
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: Row(children: [
@@ -1173,12 +1311,12 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
                   child: Container(
                     width: 36, height: 36,
                     decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.07),
+                      color: c.cardMid,
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: Colors.white12),
+                      border: Border.all(color: c.border),
                     ),
-                    child: const Icon(Icons.arrow_back_ios_new_rounded,
-                        color: Colors.white, size: 14),
+                    child: Icon(Icons.arrow_back_ios_new_rounded,
+                        color: c.textPrimary, size: 14),
                   ),
                 )
               else
@@ -1189,7 +1327,8 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
                         colors: [_accentBlue, _accentPurple]),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: const Icon(Icons.category_rounded, color: Colors.white, size: 18),
+                  child: const Icon(Icons.category_rounded,
+                      color: Colors.white, size: 18),
                 ),
               const SizedBox(width: 12),
               Expanded(
@@ -1201,16 +1340,16 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
                           ? _hoveredCategory!.label
                           : 'Select Issue Category',
                       style: GoogleFonts.rajdhani(
-                        color: Colors.white, fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                      ),
+                          color: c.textPrimary,
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800),
                     ),
                     Text(
                       _showSubIssues
                           ? 'Choose your specific issue'
                           : 'What area needs help?',
                       style: GoogleFonts.rajdhani(
-                          color: Colors.white38, fontSize: 12),
+                          color: c.textMuted, fontSize: 12),
                     ),
                   ],
                 ),
@@ -1220,21 +1359,27 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
                 child: Container(
                   width: 32, height: 32,
                   decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.07),
+                    color: c.cardMid,
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: const Icon(Icons.close_rounded, color: Colors.white38, size: 16),
+                  child: Icon(Icons.close_rounded,
+                      color: c.textMuted, size: 16),
                 ),
               ),
             ]),
           ),
           const SizedBox(height: 4),
 
-          // ── Step indicator ───────────────────────────────────────────────
+          // ── Step indicator ───────────────────────────────────────────
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+            padding: const EdgeInsets.symmetric(
+                horizontal: 20, vertical: 12),
             child: Row(children: [
-              _stepDot(label: '1', active: !_showSubIssues, done: _showSubIssues),
+              _stepDot(
+                  label: '1',
+                  active: !_showSubIssues,
+                  done: _showSubIssues,
+                  c: c),
               Expanded(
                 child: Container(
                   height: 2,
@@ -1242,18 +1387,22 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
                   decoration: BoxDecoration(
                     color: _showSubIssues
                         ? _accentBlue.withOpacity(0.6)
-                        : Colors.white12,
+                        : c.border,
                     borderRadius: BorderRadius.circular(1),
                   ),
                 ),
               ),
-              _stepDot(label: '2', active: _showSubIssues, done: false),
+              _stepDot(
+                  label: '2',
+                  active: _showSubIssues,
+                  done: false,
+                  c: c),
             ]),
           ),
 
-          const Divider(color: Colors.white12, height: 1),
+          Divider(color: c.border, height: 1),
 
-          // ── Content ──────────────────────────────────────────────────────
+          // ── Content ──────────────────────────────────────────────────
           Flexible(
             child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 220),
@@ -1270,8 +1419,8 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
                 ),
               ),
               child: _showSubIssues
-                  ? _buildSubIssueList(key: const ValueKey('sub'))
-                  : _buildCategoryGrid(key: const ValueKey('cat')),
+                  ? _buildSubIssueList(key: const ValueKey('sub'), c: c)
+                  : _buildCategoryGrid(key: const ValueKey('cat'), c: c),
             ),
           ),
         ],
@@ -1279,7 +1428,12 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
     );
   }
 
-  Widget _stepDot({required String label, required bool active, required bool done}) {
+  Widget _stepDot({
+    required String label,
+    required bool active,
+    required bool done,
+    required AppColorScheme c,
+  }) {
     return Container(
       width: 26, height: 26,
       decoration: BoxDecoration(
@@ -1287,48 +1441,52 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
             ? _statusGreen.withOpacity(0.2)
             : active
                 ? _accentBlue.withOpacity(0.2)
-                : Colors.white.withOpacity(0.07),
+                : c.cardMid,
         shape: BoxShape.circle,
         border: Border.all(
           color: done
               ? _statusGreen.withOpacity(0.6)
               : active
                   ? _accentBlue
-                  : Colors.white12,
+                  : c.border,
         ),
       ),
       child: Center(
         child: done
-            ? const Icon(Icons.check_rounded, color: _statusGreen, size: 13)
-            : Text(label, style: TextStyle(
-                color: active ? _accentBlue : Colors.white24,
-                fontSize: 11, fontWeight: FontWeight.w800)),
+            ? const Icon(Icons.check_rounded,
+                color: _statusGreen, size: 13)
+            : Text(label,
+                style: TextStyle(
+                    color: active ? _accentBlue : c.textMuted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800)),
       ),
     );
   }
 
-  Widget _buildCategoryGrid({Key? key}) {
+  Widget _buildCategoryGrid({Key? key, required AppColorScheme c}) {
     return ListView.builder(
       key: key,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
       itemCount: kIssueCategories.length,
       itemBuilder: (_, i) {
-        final cat = kIssueCategories[i];
+        final cat        = kIssueCategories[i];
         final isSelected = widget.selectedCategory?.id == cat.id;
         return GestureDetector(
           onTap: () => _selectCategory(cat),
           child: Container(
             margin: const EdgeInsets.only(bottom: 10),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            padding: const EdgeInsets.symmetric(
+                horizontal: 16, vertical: 14),
             decoration: BoxDecoration(
               color: isSelected
                   ? cat.color.withOpacity(0.12)
-                  : Colors.white.withOpacity(0.04),
+                  : c.cardMid,
               borderRadius: BorderRadius.circular(16),
               border: Border.all(
                 color: isSelected
                     ? cat.color.withOpacity(0.55)
-                    : Colors.white.withOpacity(0.09),
+                    : c.border,
               ),
             ),
             child: Row(children: [
@@ -1345,20 +1503,23 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(cat.label, style: GoogleFonts.rajdhani(
-                        color: Colors.white, fontSize: 15,
-                        fontWeight: FontWeight.w700)),
+                    Text(cat.label,
+                        style: GoogleFonts.rajdhani(
+                            color: c.textPrimary,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700)),
                     Text('${cat.subIssues.length} issue types',
                         style: GoogleFonts.rajdhani(
-                            color: Colors.white38, fontSize: 11)),
+                            color: c.textMuted, fontSize: 11)),
                   ],
                 ),
               ),
               if (isSelected)
-                Icon(Icons.check_circle_rounded, color: cat.color, size: 20)
+                Icon(Icons.check_circle_rounded,
+                    color: cat.color, size: 20)
               else
-                const Icon(Icons.chevron_right_rounded,
-                    color: Colors.white24, size: 22),
+                Icon(Icons.chevron_right_rounded,
+                    color: c.textMuted, size: 22),
             ]),
           ),
         );
@@ -1366,48 +1527,52 @@ class _IssueCategorySheetState extends State<_IssueCategorySheet> {
     );
   }
 
-  Widget _buildSubIssueList({Key? key}) {
+  Widget _buildSubIssueList({Key? key, required AppColorScheme c}) {
     final cat = _hoveredCategory!;
     return ListView.builder(
       key: key,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
       itemCount: cat.subIssues.length,
       itemBuilder: (_, i) {
-        final sub = cat.subIssues[i];
+        final sub        = cat.subIssues[i];
         final isSelected = widget.selectedSubIssue == sub &&
             widget.selectedCategory?.id == cat.id;
         return GestureDetector(
           onTap: () => _selectSubIssue(sub),
           child: Container(
             margin: const EdgeInsets.only(bottom: 8),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            padding: const EdgeInsets.symmetric(
+                horizontal: 16, vertical: 14),
             decoration: BoxDecoration(
               color: isSelected
                   ? cat.color.withOpacity(0.12)
-                  : Colors.white.withOpacity(0.04),
+                  : c.cardMid,
               borderRadius: BorderRadius.circular(14),
               border: Border.all(
                 color: isSelected
                     ? cat.color.withOpacity(0.55)
-                    : Colors.white.withOpacity(0.09),
+                    : c.border,
               ),
             ),
             child: Row(children: [
               Container(
                 width: 8, height: 8,
                 decoration: BoxDecoration(
-                  color: isSelected ? cat.color : Colors.white24,
+                  color: isSelected ? cat.color : c.textMuted,
                   shape: BoxShape.circle,
                 ),
               ),
               const SizedBox(width: 14),
               Expanded(
-                child: Text(sub, style: GoogleFonts.rajdhani(
-                    color: isSelected ? Colors.white : Colors.white70,
-                    fontSize: 14,
-                    fontWeight: isSelected
-                        ? FontWeight.w700
-                        : FontWeight.w500)),
+                child: Text(sub,
+                    style: GoogleFonts.rajdhani(
+                        color: isSelected
+                            ? c.textPrimary
+                            : c.textSub,
+                        fontSize: 14,
+                        fontWeight: isSelected
+                            ? FontWeight.w700
+                            : FontWeight.w500)),
               ),
               if (isSelected)
                 Icon(Icons.check_rounded, color: cat.color, size: 18),

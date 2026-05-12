@@ -1,150 +1,822 @@
 // lib/screens/live_tracking_screen.dart
+//
+// ✨ NVIQ Live Tracking — Production Release v2.5
+//
+// ✅ FIXES APPLIED (v2.5 additions):
+//   FIX-15: ROAD SNAPPING — Vehicle marker is now always snapped to the nearest
+//           road using the Google Maps Roads API (snapToRoads). Raw GPS coords
+//           are passed to the Roads API; the snapped WGS84 coordinate is used
+//           for the marker and trail, so the vehicle never appears in a field
+//           or building. Falls back to Kalman-filtered GPS if the Roads API
+//           fails or is rate-limited. Cache prevents duplicate API calls for
+//           the same GPS position.
+//
+//   FIX-16: ROAD-FOLLOWING POLYLINE — The trail polyline is now built from
+//           road-snapped points, so it follows the actual road geometry
+//           instead of cutting straight lines across curves. The Roads API
+//           `interpolate=true` parameter fills in intermediate road points
+//           between sparse GPS pings, giving a smooth road-hugging trail.
+//
+//   FIX-17: ROAD-FOLLOWING INTERPOLATION — Between GPS pings (every ~10 s)
+//           the vehicle marker now moves along the road path returned by the
+//           Roads API rather than in a straight Euclidean line. A road-path
+//           point list is stored per vehicle; the ticker walks the marker
+//           along that list so it visually drives on the road at all times.
+//           Falls back to straight-line interpolation when road path is absent.
+//
+// ✅ PREVIOUS FIXES (v2.4):
+//   FIX-12: IGNITION LIVE STATUS (robust parser)
+//   FIX-13: TODAY ENGINE HOURS (persistent via SharedPreferences)
+//   FIX-14: DRIVE TIME & SESSION REMOVED
+//
+// ✅ PREVIOUS FIXES (v2.3):
+//   FIX-10: SUNLIGHT-READABLE TEXT
+//   FIX-11: COORDINATE OFFSET CORRECTED (WGS84 passthrough for IOPGPS)
+
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:nviq_app/providers/app_settings_provider.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models/vehicle_model.dart';
+import '../models/geofence_model.dart';
 import '../providers/fleet_provider.dart';
 import '../services/location_service.dart';
+import '../services/persistent_sync_service.dart';
 import 'alerts_screen.dart';
+import 'trip_history_screen.dart';
+import 'dashboard_screen.dart' hide vehicleTypeColor, VehicleImageWidget;
+import 'geofence_screen.dart';
+import 'playback_screen.dart';
 
-// ── Palette ────────────────────────────────────────────────────────────────────
-const _bgDark       = Color(0xff060610);
-const _cardDark     = Color(0xff0d0d1f);
-const _cardMid      = Color(0xff13132a);
-const _accentBlue   = Color(0xff4f8ef7);
-const _accentPurple = Color(0xff7c5ff5);
-const _statusGreen  = Color(0xff00e5a0);
-const _statusOrange = Color(0xffffb547);
-const _statusRed    = Color(0xffff4f6a);
+// ── Palette ───────────────────────────────────────────────────────────────────
+const _bgDark        = Color(0xff030309);
+const _cardDark      = Color(0xff07070f);
+const _cardMid       = Color(0xff0c0c1a);
+const _accentBlue    = Color(0xff4f8ef7);
+const _accentPurple  = Color(0xff7c5ff5);
+const _statusGreen   = Color(0xff00e5a0);
+const _statusOrange  = Color(0xffffb547);
+const _statusRed     = Color(0xffff4f6a);
+const _routeColor    = Color(0xff4f8ef7);
+const _startColor    = Color(0xff00e5a0);
+const _geofenceColor = Color(0xff4f8ef7);
 
-// ── Poll interval — must match backend (iopgps.poller.js) ─────────────────────
-const _kPollIntervalMs = 10000; // 10 seconds
+const _labelColor    = Color(0xffffffff);
+const _valueColor    = Color(0xffffffff);
+const _subValueColor = Color(0xffe0eeff);
+const _badgeText     = Color(0xffffffff);
+const _dimLabel      = Color(0xffc8deff);
 
-// ═════════════════════════════════════════════════════════════════════════════
-//  SMOOTH POSITION INTERPOLATOR
-// ═════════════════════════════════════════════════════════════════════════════
-class _Interpolator {
-  LatLng  fromPos;
-  LatLng  toPos;
-  double  fromHeading;
-  double  toHeading;
-  double  currentHeading;
-  LatLng  currentPos;
-  int startMs;
-  final int durationMs;
+const _bgLight      = Color(0xfff0f2f8);
+const _cardLight    = Color(0xffffffff);
+const _cardMidLight = Color(0xfff5f7fc);
+const _textDark     = Color(0xff101030);
 
-  _Interpolator({
-    required this.fromPos,
-    required this.toPos,
+// ── Timing ────────────────────────────────────────────────────────────────────
+const _kPollMs              = 10000;
+const _kMaxTrailPts         = 500;
+const _kMinTrailDistM       = 3.0;
+const _kWanwayDataRefreshMs = 900000; // 15 min
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FIX-15/16/17: ROADS API CONFIG
+// Replace the value below with your Google Maps Roads API key.
+// Enable "Roads API" in Google Cloud Console for the same project as your
+// Maps SDK key. The Roads API is billed separately from the Maps SDK.
+// ─────────────────────────────────────────────────────────────────────────────
+const _kRoadsApiKey = 'YOUR_GOOGLE_MAPS_ROADS_API_KEY';
+// Maximum points per Roads API call (API limit = 100)
+const _kRoadsMaxPts = 80;
+// Minimum distance (metres) before we fire another Roads API snap request
+const _kRoadsSnapMinDistM = 8.0;
+// Road-snap cache TTL — reuse snapped position if GPS hasn't moved > 15 m
+const _kRoadsSnapCacheDistM = 15.0;
+
+// ── Asset map ─────────────────────────────────────────────────────────────────
+const _kVehicleAssets = <String, String>{
+  'car':       'assets/images/car.png',
+  'truck':     'assets/images/truck.png',
+  'bike':      'assets/images/motorcycle.png',
+  'auto':      'assets/images/rikshaw.png',
+  'bus':       'assets/images/bus.png',
+  'van':       'assets/images/van.png',
+  'ambulance': 'assets/images/ambulance.png',
+  'tractor':   'assets/images/tractor.png',
+};
+
+// ── Map style JSON strings ────────────────────────────────────────────────────
+const _kClearNightStyle = '''[
+  {"elementType":"geometry","stylers":[{"color":"#0d0d1a"}]},
+  {"elementType":"labels.icon","stylers":[{"visibility":"off"}]},
+  {"elementType":"labels.text.fill","stylers":[{"color":"#8fa8d0"}]},
+  {"elementType":"labels.text.stroke","stylers":[{"color":"#080814","weight":3}]},
+  {"featureType":"administrative","elementType":"geometry","stylers":[{"color":"#1a1a30"}]},
+  {"featureType":"administrative.country","elementType":"labels.text.fill","stylers":[{"color":"#7ab0e8"}]},
+  {"featureType":"administrative.locality","elementType":"labels.text.fill","stylers":[{"color":"#90b8f0"}]},
+  {"featureType":"landscape","elementType":"geometry","stylers":[{"color":"#0d0d1c"}]},
+  {"featureType":"poi","elementType":"geometry","stylers":[{"color":"#121225"}]},
+  {"featureType":"poi.park","elementType":"geometry","stylers":[{"color":"#0a1a10"}]},
+  {"featureType":"road","elementType":"geometry","stylers":[{"color":"#1e2850"}]},
+  {"featureType":"road.arterial","elementType":"geometry","stylers":[{"color":"#253060"}]},
+  {"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#1a4090"}]},
+  {"featureType":"road.highway","elementType":"geometry.stroke","stylers":[{"color":"#2a60c8","weight":2}]},
+  {"featureType":"road.highway","elementType":"labels.text.fill","stylers":[{"color":"#ddeeff"}]},
+  {"featureType":"water","elementType":"geometry","stylers":[{"color":"#04091a"}]},
+  {"featureType":"water","elementType":"labels.text.fill","stylers":[{"color":"#2a5080"}]}
+]''';
+
+const _kBlueSteelStyle = '''[
+  {"elementType":"geometry","stylers":[{"color":"#0a1628"}]},
+  {"elementType":"labels.text.fill","stylers":[{"color":"#a8c8f0"}]},
+  {"elementType":"labels.text.stroke","stylers":[{"color":"#040c18","weight":3}]},
+  {"featureType":"administrative.locality","elementType":"labels.text.fill","stylers":[{"color":"#98c8ff"}]},
+  {"featureType":"landscape","elementType":"geometry","stylers":[{"color":"#0c1a2e"}]},
+  {"featureType":"poi.park","elementType":"geometry","stylers":[{"color":"#082014"}]},
+  {"featureType":"road","elementType":"geometry","stylers":[{"color":"#203050"}]},
+  {"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#0048b0"}]},
+  {"featureType":"road.highway","elementType":"geometry.stroke","stylers":[{"color":"#0060e0","weight":2}]},
+  {"featureType":"water","elementType":"geometry","stylers":[{"color":"#061020"}]}
+]''';
+
+const _kVividDayStyle = '''[
+  {"elementType":"geometry","stylers":[{"color":"#f5f5f5"}]},
+  {"elementType":"labels.icon","stylers":[{"visibility":"off"}]},
+  {"elementType":"labels.text.fill","stylers":[{"color":"#303050"}]},
+  {"featureType":"landscape","elementType":"geometry","stylers":[{"color":"#eeeeee"}]},
+  {"featureType":"poi.park","elementType":"geometry","stylers":[{"color":"#c8e8c8"}]},
+  {"featureType":"road","elementType":"geometry","stylers":[{"color":"#ffffff"}]},
+  {"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#ffd040"}]},
+  {"featureType":"water","elementType":"geometry","stylers":[{"color":"#a0c8e8"}]}
+]''';
+
+const _kTerrainProStyle = '''[
+  {"elementType":"geometry","stylers":[{"color":"#1a1208"}]},
+  {"elementType":"labels.text.fill","stylers":[{"color":"#d0b880"}]},
+  {"featureType":"landscape","elementType":"geometry","stylers":[{"color":"#1c1508"}]},
+  {"featureType":"poi.park","elementType":"geometry","stylers":[{"color":"#0e1a06"}]},
+  {"featureType":"road","elementType":"geometry","stylers":[{"color":"#3a2808"}]},
+  {"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#905010"}]},
+  {"featureType":"road.highway","elementType":"geometry.stroke","stylers":[{"color":"#c07020","weight":2}]},
+  {"featureType":"water","elementType":"geometry","stylers":[{"color":"#04101c"}]}
+]''';
+
+// ── Map style config ──────────────────────────────────────────────────────────
+class _MapStyleConfig {
+  final String   label;
+  final IconData icon;
+  final Color    accent;
+  final String?  jsonStyle;
+  final MapType  mapType;
+  final bool     isLight;
+
+  const _MapStyleConfig({
+    required this.label,
+    required this.icon,
+    required this.accent,
+    this.jsonStyle,
+    this.mapType = MapType.normal,
+    this.isLight = false,
+  });
+}
+
+final _kMapStyles = [
+  const _MapStyleConfig(label: 'Clear Night', icon: Icons.nights_stay_rounded,
+      accent: Color(0xff4f8ef7), jsonStyle: _kClearNightStyle),
+  const _MapStyleConfig(label: 'Blue Steel', icon: Icons.water_rounded,
+      accent: Color(0xff2080ff), jsonStyle: _kBlueSteelStyle),
+  const _MapStyleConfig(label: 'Vivid Day', icon: Icons.wb_sunny_rounded,
+      accent: Color(0xff2040c0), jsonStyle: _kVividDayStyle, isLight: true),
+  const _MapStyleConfig(label: 'Terrain', icon: Icons.landscape_rounded,
+      accent: Color(0xffc07020), jsonStyle: _kTerrainProStyle),
+  const _MapStyleConfig(label: 'Hybrid', icon: Icons.layers_rounded,
+      accent: Color(0xffffb547), mapType: MapType.hybrid),
+];
+
+// ── Position record ───────────────────────────────────────────────────────────
+class _PositionRecord {
+  final LatLng   position;
+  final double   speed;
+  final double   heading;
+  final DateTime gpsTime;
+  final DateTime deviceTime;
+
+  const _PositionRecord({
+    required this.position,
+    required this.speed,
+    required this.heading,
+    required this.gpsTime,
+    required this.deviceTime,
+  });
+
+  Map<String, dynamic> toPlaybackPoint() => {
+    'lat':        position.latitude,
+    'lng':        position.longitude,
+    'speed':      speed,
+    'heading':    heading,
+    'timestamp':  gpsTime.toIso8601String(),
+    'deviceTime': deviceTime.toIso8601String(),
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FIX-15/16/17: ROAD SNAP SERVICE
+// Calls Google Maps Roads API to:
+//   1. Snap a single GPS point to the nearest road (snapToRoads, 1 point)
+//   2. Build an interpolated road-following path between two GPS pings
+//      (snapToRoads with interpolate=true, up to _kRoadsMaxPts points)
+//
+// Thread safety: all calls are async; results are returned via Future.
+// Cache: per-vehicle last-snapped position is cached to avoid duplicate calls.
+// Fallback: on any error the raw Kalman-filtered position is returned.
+// ─────────────────────────────────────────────────────────────────────────────
+class _RoadSnapService {
+  // Singleton — one instance shared across all vehicles
+  static final _RoadSnapService instance = _RoadSnapService._();
+  _RoadSnapService._();
+
+  // Per-vehicle snap cache: stores last Roads API result so we skip the API
+  // call when the vehicle hasn't moved more than _kRoadsSnapCacheDistM metres.
+  final Map<String, LatLng>       _snapCache      = {};
+  final Map<String, List<LatLng>> _roadPathCache  = {};
+  final Set<String>               _inFlight       = {};
+
+  // ── Snap a single point to the nearest road ──────────────────────────────
+  // Returns: road-snapped LatLng, or [fallback] on failure.
+  // vehicleId is used as the cache key.
+  Future<LatLng> snapPoint({
+    required String vehicleId,
+    required LatLng raw,
+    required LatLng fallback,
+  }) async {
+    // Skip if Roads API key not set
+    if (_kRoadsApiKey == 'YOUR_GOOGLE_MAPS_ROADS_API_KEY') return fallback;
+
+    // Cache hit: vehicle hasn't moved enough to warrant a new API call
+    final cached = _snapCache[vehicleId];
+    if (cached != null &&
+        _distM(cached, raw) < _kRoadsSnapCacheDistM) {
+      return cached;
+    }
+
+    // Deduplicate in-flight requests per vehicle
+    if (_inFlight.contains('snap_$vehicleId')) return cached ?? fallback;
+    _inFlight.add('snap_$vehicleId');
+
+    try {
+      final uri = Uri.parse(
+        'https://roads.googleapis.com/v1/snapToRoads'
+        '?path=${raw.latitude},${raw.longitude}'
+        '&key=$_kRoadsApiKey',
+      );
+      final resp = await http
+          .get(uri)
+          .timeout(const Duration(seconds: 5));
+
+      if (resp.statusCode == 200) {
+        final body = jsonDecode(resp.body) as Map<String, dynamic>;
+        final pts  = body['snappedPoints'] as List<dynamic>?;
+        if (pts != null && pts.isNotEmpty) {
+          final loc    = pts.first['location'] as Map<String, dynamic>;
+          final snapped = LatLng(
+            (loc['latitude']  as num).toDouble(),
+            (loc['longitude'] as num).toDouble(),
+          );
+          _snapCache[vehicleId] = snapped;
+          return snapped;
+        }
+      }
+    } catch (e) {
+      debugPrint('⚠️ Roads API snapPoint error [$vehicleId]: $e');
+    } finally {
+      _inFlight.remove('snap_$vehicleId');
+    }
+    return cached ?? fallback;
+  }
+
+  // ── Build road-following path between two GPS pings ──────────────────────
+  // Uses snapToRoads with interpolate=true to get road geometry between
+  // [from] and [to]. Returns a list of LatLng points on the road.
+  // The list is used by _RoadInterpolator to walk the marker smoothly.
+  // Returns [from, to] straight-line fallback on any failure.
+  Future<List<LatLng>> buildRoadPath({
+    required String vehicleId,
+    required LatLng from,
+    required LatLng to,
+  }) async {
+    final straight = [from, to];
+
+    if (_kRoadsApiKey == 'YOUR_GOOGLE_MAPS_ROADS_API_KEY') return straight;
+    if (_distM(from, to) < _kRoadsSnapMinDistM) return straight;
+    if (_inFlight.contains('path_$vehicleId')) {
+      return _roadPathCache[vehicleId] ?? straight;
+    }
+    _inFlight.add('path_$vehicleId');
+
+    try {
+      // Roads API path string: "lat,lng|lat,lng"
+      // We only pass from and to; interpolate=true fills in the road shape.
+      final path = '${from.latitude},${from.longitude}|${to.latitude},${to.longitude}';
+      final uri  = Uri.parse(
+        'https://roads.googleapis.com/v1/snapToRoads'
+        '?path=$path'
+        '&interpolate=true'
+        '&key=$_kRoadsApiKey',
+      );
+      final resp = await http
+          .get(uri)
+          .timeout(const Duration(seconds: 6));
+
+      if (resp.statusCode == 200) {
+        final body = jsonDecode(resp.body) as Map<String, dynamic>;
+        final pts  = body['snappedPoints'] as List<dynamic>?;
+        if (pts != null && pts.length >= 2) {
+          final road = pts.map((p) {
+            final loc = p['location'] as Map<String, dynamic>;
+            return LatLng(
+              (loc['latitude']  as num).toDouble(),
+              (loc['longitude'] as num).toDouble(),
+            );
+          }).toList();
+          _roadPathCache[vehicleId] = road;
+          // Also update the single-point snap cache with the last road point
+          _snapCache[vehicleId] = road.last;
+          return road;
+        }
+      }
+    } catch (e) {
+      debugPrint('⚠️ Roads API buildRoadPath error [$vehicleId]: $e');
+    } finally {
+      _inFlight.remove('path_$vehicleId');
+    }
+    return _roadPathCache[vehicleId] ?? straight;
+  }
+
+  // ── Snap a batch of trail points (for trail rebuild) ─────────────────────
+  // Used to re-snap an existing trail after the Roads API becomes available.
+  // Batches up to _kRoadsMaxPts points per call.
+  Future<List<LatLng>> snapTrail(List<LatLng> rawTrail) async {
+    if (_kRoadsApiKey == 'YOUR_GOOGLE_MAPS_ROADS_API_KEY') return rawTrail;
+    if (rawTrail.length < 2) return rawTrail;
+
+    final result = <LatLng>[];
+    // Process in chunks of _kRoadsMaxPts
+    for (int i = 0; i < rawTrail.length; i += _kRoadsMaxPts) {
+      final chunk = rawTrail.sublist(
+          i, math.min(i + _kRoadsMaxPts, rawTrail.length));
+      final path  = chunk.map((p) => '${p.latitude},${p.longitude}').join('|');
+      try {
+        final uri = Uri.parse(
+          'https://roads.googleapis.com/v1/snapToRoads'
+          '?path=$path'
+          '&interpolate=true'
+          '&key=$_kRoadsApiKey',
+        );
+        final resp = await http
+            .get(uri)
+            .timeout(const Duration(seconds: 8));
+        if (resp.statusCode == 200) {
+          final body = jsonDecode(resp.body) as Map<String, dynamic>;
+          final pts  = body['snappedPoints'] as List<dynamic>?;
+          if (pts != null && pts.isNotEmpty) {
+            for (final p in pts) {
+              final loc = p['location'] as Map<String, dynamic>;
+              result.add(LatLng(
+                (loc['latitude']  as num).toDouble(),
+                (loc['longitude'] as num).toDouble(),
+              ));
+            }
+            continue;
+          }
+        }
+      } catch (_) {}
+      // Fallback: keep raw chunk
+      result.addAll(chunk);
+    }
+    return result;
+  }
+
+  static double _distM(LatLng a, LatLng b) {
+    const r   = 6371000.0;
+    final dL  = (b.latitude  - a.latitude)  * math.pi / 180;
+    final dG  = (b.longitude - a.longitude) * math.pi / 180;
+    final s   = math.sin(dL / 2);
+    final t   = math.sin(dG / 2);
+    return 2 * r * math.asin(math.sqrt(
+        s * s + math.cos(a.latitude * math.pi / 180) *
+            math.cos(b.latitude * math.pi / 180) * t * t));
+  }
+
+  void clearVehicle(String vehicleId) {
+    _snapCache.remove(vehicleId);
+    _roadPathCache.remove(vehicleId);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FIX-17: ROAD-FOLLOWING INTERPOLATOR
+// Replaces the old straight-line _Interpolator between GPS pings.
+// Walks the marker along the road path returned by the Roads API.
+// Falls back to straight-line when no road path is available.
+// ─────────────────────────────────────────────────────────────────────────────
+class _RoadInterpolator {
+  // Road path to walk (may have 2+ points from Roads API)
+  List<LatLng> roadPath;
+  double fromHeading, toHeading, currentHeading;
+  LatLng currentPos;
+  int    startMs;
+  final  int durationMs;
+
+  // Cumulative distances along road path (for progress mapping)
+  late List<double> _cumDist;
+  late double       _totalDist;
+
+  _RoadInterpolator({
+    required this.roadPath,
     required this.fromHeading,
     required this.toHeading,
     required this.startMs,
-    this.durationMs = _kPollIntervalMs,
-  })  : currentPos     = fromPos,
-        currentHeading = fromHeading;
+    this.durationMs = _kPollMs,
+  })  : currentPos     = roadPath.first,
+        currentHeading = fromHeading {
+    _buildCumDist();
+  }
 
+  void _buildCumDist() {
+    _cumDist = [0.0];
+    for (int i = 1; i < roadPath.length; i++) {
+      _cumDist.add(_cumDist.last + _RoadSnapService._distM(roadPath[i - 1], roadPath[i]));
+    }
+    _totalDist = _cumDist.last;
+  }
+
+  // Returns true while still animating
   bool tick() {
-    final elapsed  = DateTime.now().millisecondsSinceEpoch - startMs;
-    final t        = (elapsed / durationMs).clamp(0.0, 1.0);
-    final eased    = _easeInOut(t);
+    final t = ((DateTime.now().millisecondsSinceEpoch - startMs) / durationMs)
+        .clamp(0.0, 1.0);
+    // Ease in-out
+    final e = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
 
-    currentPos = LatLng(
-      fromPos.latitude  + (toPos.latitude  - fromPos.latitude)  * eased,
-      fromPos.longitude + (toPos.longitude - fromPos.longitude) * eased,
-    );
+    if (_totalDist < 0.5 || roadPath.length < 2) {
+      // Degenerate path — straight lerp fallback
+      currentPos = LatLng(
+        roadPath.first.latitude  + (roadPath.last.latitude  - roadPath.first.latitude)  * e,
+        roadPath.first.longitude + (roadPath.last.longitude - roadPath.first.longitude) * e,
+      );
+    } else {
+      // Walk along road path proportionally
+      final targetDist = _totalDist * e;
+      int seg = 0;
+      for (int i = 1; i < _cumDist.length; i++) {
+        if (_cumDist[i] >= targetDist) { seg = i - 1; break; }
+        seg = i - 1;
+      }
+      seg = seg.clamp(0, roadPath.length - 2);
+      final segLen = _cumDist[seg + 1] - _cumDist[seg];
+      final segT   = segLen < 0.001 ? 0.0 :
+          (targetDist - _cumDist[seg]) / segLen;
+      final a = roadPath[seg];
+      final b = roadPath[seg + 1];
+      currentPos = LatLng(
+        a.latitude  + (b.latitude  - a.latitude)  * segT,
+        a.longitude + (b.longitude - a.longitude) * segT,
+      );
+      // Heading: angle of current road segment
+      final dLat = b.latitude  - a.latitude;
+      final dLng = b.longitude - a.longitude;
+      if (dLat.abs() > 0.000001 || dLng.abs() > 0.000001) {
+        currentHeading = (math.atan2(dLng, dLat) * 180 / math.pi + 360) % 360;
+      }
+    }
 
-    double dH = toHeading - fromHeading;
+    // Blend heading toward final
+    double dH = toHeading - currentHeading;
     if (dH >  180) dH -= 360;
     if (dH < -180) dH += 360;
-    currentHeading = (fromHeading + dH * eased) % 360;
+    currentHeading = (currentHeading + dH * e * 0.3) % 360;
 
     return t < 1.0;
   }
 
-  void retarget(LatLng newTo, double newHeading) {
-    fromPos     = currentPos;
-    fromHeading = currentHeading;
-    toPos       = newTo;
-    toHeading   = newHeading;
-    startMs     = DateTime.now().millisecondsSinceEpoch;
+  void retarget({required List<LatLng> newRoadPath, required double newToHeading}) {
+    roadPath      = newRoadPath.isNotEmpty ? newRoadPath : [currentPos, newRoadPath.last];
+    fromHeading   = currentHeading;
+    toHeading     = newToHeading;
+    startMs       = DateTime.now().millisecondsSinceEpoch;
+    _buildCumDist();
+  }
+}
+
+// ── PNG map icon generator ────────────────────────────────────────────────────
+class _PngMapIcon {
+  static final Map<String, BitmapDescriptor> _cache = {};
+
+  static Future<BitmapDescriptor> build({
+    required String type,
+    required Color  bodyColor,
+    required bool   active,
+    required String statusKey,
+    double headingDeg = 0,
+  }) async {
+    final bucket   = ((headingDeg % 360) / 5).round() * 5;
+    final cacheKey = '${type}_${bodyColor.value}_${active ? 1 : 0}_${statusKey}_$bucket';
+    if (_cache.containsKey(cacheKey)) return _cache[cacheKey]!;
+
+    final sz   = active ? 96.0 : 72.0;
+    final half = sz / 2;
+    final rad  = bucket * math.pi / 180.0;
+
+    final assetPath = _kVehicleAssets[type] ?? _kVehicleAssets['car']!;
+    ui.Image pngImage;
+    try {
+      final data  = await rootBundle.load(assetPath);
+      final codec = await ui.instantiateImageCodec(
+          data.buffer.asUint8List(),
+          targetWidth: sz.toInt(), targetHeight: sz.toInt());
+      pngImage = (await codec.getNextFrame()).image;
+    } catch (_) {
+      final rec  = ui.PictureRecorder();
+      final c    = Canvas(rec);
+      c.drawCircle(Offset(half, half), half * 0.7, Paint()..color = bodyColor);
+      final img   = await rec.endRecording().toImage(sz.toInt(), sz.toInt());
+      final bytes = await img.toByteData(format: ui.ImageByteFormat.png);
+      final desc  = BitmapDescriptor.fromBytes(bytes!.buffer.asUint8List());
+      _cache[cacheKey] = desc;
+      return desc;
+    }
+
+    final rec    = ui.PictureRecorder();
+    final canvas = Canvas(rec, Rect.fromLTWH(0, 0, sz, sz));
+
+    if (active) {
+      canvas.drawCircle(Offset(half, half), half * 0.82,
+          Paint()..color = bodyColor.withOpacity(0.30)
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 18));
+      canvas.drawCircle(Offset(half, half), half * 0.80,
+          Paint()..color = bodyColor.withOpacity(0.60)
+            ..style = PaintingStyle.stroke..strokeWidth = 2.5);
+    }
+    canvas.drawCircle(Offset(half, half), half * 0.72,
+        Paint()..color = bodyColor.withOpacity(active ? 0.22 : 0.14));
+    canvas.drawCircle(Offset(half, half), half * 0.72,
+        Paint()..color = bodyColor.withOpacity(active ? 0.55 : 0.35)
+          ..style = PaintingStyle.stroke..strokeWidth = active ? 2.0 : 1.5);
+
+    canvas.save();
+    canvas.translate(half, half);
+    canvas.rotate(rad);
+    canvas.translate(-half, -half);
+    final imgSz  = sz * 0.62;
+    final offset = (sz - imgSz) / 2;
+    canvas.drawImageRect(
+      pngImage,
+      Rect.fromLTWH(0, 0, pngImage.width.toDouble(), pngImage.height.toDouble()),
+      Rect.fromLTWH(offset, offset, imgSz, imgSz),
+      Paint()..filterQuality = FilterQuality.high,
+    );
+    canvas.restore();
+
+    final dotColor = _dotColor(statusKey);
+    final dotR  = sz * 0.10;
+    final dotCx = half + half * 0.52;
+    final dotCy = half + half * 0.52;
+    canvas.drawCircle(Offset(dotCx, dotCy), dotR + 2.0, Paint()..color = _bgDark);
+    canvas.drawCircle(Offset(dotCx, dotCy), dotR,       Paint()..color = dotColor);
+    canvas.drawCircle(
+      Offset(dotCx - dotR * 0.25, dotCy - dotR * 0.25),
+      dotR * 0.35,
+      Paint()..color = Colors.white.withOpacity(0.50),
+    );
+
+    if (active && statusKey == 'moving') {
+      final ap = Path()
+        ..moveTo(half, sz * 0.04)
+        ..lineTo(half - sz * 0.065, sz * 0.13)
+        ..lineTo(half, sz * 0.10)
+        ..lineTo(half + sz * 0.065, sz * 0.13)
+        ..close();
+      canvas.drawPath(ap,
+          Paint()..color = Colors.white.withOpacity(0.90)..style = PaintingStyle.fill);
+    }
+
+    final img   = await rec.endRecording().toImage(sz.toInt(), sz.toInt());
+    final bytes = await img.toByteData(format: ui.ImageByteFormat.png);
+    final desc  = BitmapDescriptor.fromBytes(bytes!.buffer.asUint8List());
+    _cache[cacheKey] = desc;
+    return desc;
   }
 
-  static double _easeInOut(double t) =>
-      t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
+  static Color _dotColor(String statusKey) {
+    switch (statusKey) {
+      case 'moving': return _statusGreen;
+      case 'idle':   return _statusOrange;
+      default:       return Colors.white38;
+    }
+  }
+
+  static void clearCache() => _cache.clear();
 }
 
-// ── Vehicle runtime state ─────────────────────────────────────────────────────
+// ── Coordinate validator (India bounding box) ─────────────────────────────────
+class _CoordValidator {
+  static const _minLat = 6.0, _maxLat = 37.6;
+  static const _minLng = 68.0, _maxLng = 97.5;
+  static const _maxJumpKm = 500.0;
+  LatLng? _lastGood;
+
+  LatLng? validate(double lat, double lng) {
+    if (lat.isNaN || lng.isNaN || lat.isInfinite || lng.isInfinite) return null;
+    if (lat == 0.0 && lng == 0.0) return null;
+    if (lat < _minLat || lat > _maxLat || lng < _minLng || lng > _maxLng) return null;
+    final pos = LatLng(lat, lng);
+    if (_lastGood != null) {
+      if (_lastGood!.latitude == 0.0 && _lastGood!.longitude == 0.0) {
+        _lastGood = null;
+      } else {
+        final jumpKm = _haversineKm(_lastGood!, pos);
+        if (jumpKm > _maxJumpKm) { _lastGood = pos; return pos; }
+      }
+    }
+    _lastGood = pos;
+    return pos;
+  }
+
+  static double _haversineKm(LatLng a, LatLng b) {
+    const r  = 6371.0;
+    final dL = (b.latitude  - a.latitude)  * math.pi / 180;
+    final dG = (b.longitude - a.longitude) * math.pi / 180;
+    final s  = math.sin(dL / 2);
+    final t  = math.sin(dG / 2);
+    return 2 * r * math.asin(math.sqrt(
+        s * s + math.cos(a.latitude * math.pi / 180) *
+            math.cos(b.latitude * math.pi / 180) * t * t));
+  }
+}
+
+// ── Kalman filter ─────────────────────────────────────────────────────────────
+class _KalmanLatLng {
+  static const _Q = 0.5;
+  double _latEst = 0, _lngEst = 0, _latP = 1, _lngP = 1;
+  bool   _init   = false;
+  final List<LatLng> _warmupBuffer = [];
+  static const _warmupCount = 3;
+
+  LatLng update(LatLng raw, double accuracyM) {
+    final r = (accuracyM > 0 ? accuracyM : 20.0).clamp(5.0, 80.0);
+    final R = r * r;
+    if (!_init) {
+      _warmupBuffer.add(raw);
+      if (_warmupBuffer.length < _warmupCount) return raw;
+      final avgLat = _warmupBuffer.map((p) => p.latitude ).reduce((a, b) => a + b) / _warmupCount;
+      final avgLng = _warmupBuffer.map((p) => p.longitude).reduce((a, b) => a + b) / _warmupCount;
+      _latEst = avgLat; _lngEst = avgLng;
+      _latP = R; _lngP = R; _init = true;
+      _warmupBuffer.clear();
+      return LatLng(avgLat, avgLng);
+    }
+    final pL = _latP + _Q; final pG = _lngP + _Q;
+    final kL = pL / (pL + R); final kG = pG / (pG + R);
+    _latEst += kL * (raw.latitude  - _latEst);
+    _lngEst += kG * (raw.longitude - _lngEst);
+    _latP = (1 - kL) * pL; _lngP = (1 - kG) * pG;
+    return LatLng(_latEst, _lngEst);
+  }
+
+  void reset() { _init = false; _warmupBuffer.clear(); }
+}
+
+// ── Heading calculator ────────────────────────────────────────────────────────
+class _HeadingCalc {
+  LatLng? _prev;
+  double update(LatLng next, double fallback) {
+    final prev = _prev; _prev = next;
+    if (prev == null) return fallback;
+    final dLat = next.latitude  - prev.latitude;
+    final dLng = next.longitude - prev.longitude;
+    if (dLat.abs() < 0.000027 && dLng.abs() < 0.000027) return fallback;
+    return (math.atan2(dLng, dLat) * 180.0 / math.pi + 360) % 360;
+  }
+}
+
+// ── Per-vehicle runtime state ─────────────────────────────────────────────────
 class _VState {
-  final LatLng position;
-  final double heading;
-  final double speed;
+  final LatLng   position, smoothPos;
+  final double   heading, speed;
   final VehicleStatus status;
-  final DateTime lastSeen;
-  final Duration driveTime;
-  final double distanceKm;
-  final double todayDistanceKm;
-  final double totalDistanceKm;
-  final int    gpsSatellites;
-  final double gpsAccuracy;     // metres
-  final double maxSpeedKmh;
-  final int    stopCount;
+  final bool     isOnline;
+  final DateTime lastSeen, installDate, lastFixTime;
+  final Duration parkedFor;
+  final double   distanceKm, todayDistanceKm, totalDistanceKm;
+  final int      gpsSatellites;
+  final double   gpsAccuracy, maxSpeedKmh, batteryVoltage;
+  final int      stopCount;
+  final bool     ignitionOn;
+  final bool     todayDistFromBackend;
+  final int      todayEngineSeconds;
+  final bool     ignitionRawReceived;
 
   const _VState({
-    required this.position,
-    required this.heading,
-    required this.speed,
-    required this.status,
+    required this.position,  required this.smoothPos,
+    required this.heading,   required this.speed,
+    required this.status,    required this.isOnline,
     required this.lastSeen,
-    this.driveTime       = Duration.zero,
-    this.distanceKm      = 0.0,
-    this.todayDistanceKm = 0.0,
-    this.totalDistanceKm = 0.0,
-    this.gpsSatellites   = 0,
-    this.gpsAccuracy     = 0.0,
-    this.maxSpeedKmh     = 0.0,
-    this.stopCount       = 0,
-  });
+    DateTime? installDate,   DateTime? lastFixTime,
+    this.parkedFor            = Duration.zero,
+    this.distanceKm           = 0.0,
+    this.todayDistanceKm      = 0.0,
+    this.totalDistanceKm      = 0.0,
+    this.gpsSatellites        = 0,
+    this.gpsAccuracy          = 0.0,
+    this.maxSpeedKmh          = 0.0,
+    this.stopCount            = 0,
+    this.batteryVoltage       = 0.0,
+    this.ignitionOn           = false,
+    this.todayDistFromBackend = false,
+    this.todayEngineSeconds   = 0,
+    this.ignitionRawReceived  = false,
+  })  : installDate = installDate ?? lastSeen,
+        lastFixTime = lastFixTime ?? lastSeen;
 
   _VState copyWith({
-    LatLng? position, double? heading, double? speed,
-    VehicleStatus? status, DateTime? lastSeen,
-    Duration? driveTime, double? distanceKm,
-    double? todayDistanceKm, double? totalDistanceKm,
-    int? gpsSatellites, double? gpsAccuracy,
-    double? maxSpeedKmh, int? stopCount,
+    LatLng? position,       LatLng? smoothPos,
+    double? heading,        double? speed,
+    VehicleStatus? status,  bool? isOnline,
+    DateTime? lastSeen,     DateTime? installDate, DateTime? lastFixTime,
+    Duration? parkedFor,
+    double? distanceKm,     double? todayDistanceKm, double? totalDistanceKm,
+    int? gpsSatellites,     double? gpsAccuracy,
+    double? maxSpeedKmh,    int? stopCount,
+    double? batteryVoltage, bool? ignitionOn,
+    bool? todayDistFromBackend,
+    int?  todayEngineSeconds,
+    bool? ignitionRawReceived,
   }) => _VState(
-    position:        position        ?? this.position,
-    heading:         heading         ?? this.heading,
-    speed:           speed           ?? this.speed,
-    status:          status          ?? this.status,
-    lastSeen:        lastSeen        ?? this.lastSeen,
-    driveTime:       driveTime       ?? this.driveTime,
-    distanceKm:      distanceKm      ?? this.distanceKm,
-    todayDistanceKm: todayDistanceKm ?? this.todayDistanceKm,
-    totalDistanceKm: totalDistanceKm ?? this.totalDistanceKm,
-    gpsSatellites:   gpsSatellites   ?? this.gpsSatellites,
-    gpsAccuracy:     gpsAccuracy     ?? this.gpsAccuracy,
-    maxSpeedKmh:     maxSpeedKmh     ?? this.maxSpeedKmh,
-    stopCount:       stopCount       ?? this.stopCount,
+    position:             position             ?? this.position,
+    smoothPos:            smoothPos            ?? this.smoothPos,
+    heading:              heading              ?? this.heading,
+    speed:                speed                ?? this.speed,
+    status:               status               ?? this.status,
+    isOnline:             isOnline             ?? this.isOnline,
+    lastSeen:             lastSeen             ?? this.lastSeen,
+    installDate:          installDate          ?? this.installDate,
+    lastFixTime:          lastFixTime          ?? this.lastFixTime,
+    parkedFor:            parkedFor            ?? this.parkedFor,
+    distanceKm:           distanceKm           ?? this.distanceKm,
+    todayDistanceKm:      todayDistanceKm      ?? this.todayDistanceKm,
+    totalDistanceKm:      totalDistanceKm      ?? this.totalDistanceKm,
+    gpsSatellites:        gpsSatellites        ?? this.gpsSatellites,
+    gpsAccuracy:          gpsAccuracy          ?? this.gpsAccuracy,
+    maxSpeedKmh:          maxSpeedKmh          ?? this.maxSpeedKmh,
+    stopCount:            stopCount            ?? this.stopCount,
+    batteryVoltage:       batteryVoltage       ?? this.batteryVoltage,
+    ignitionOn:           ignitionOn           ?? this.ignitionOn,
+    todayDistFromBackend: todayDistFromBackend ?? this.todayDistFromBackend,
+    todayEngineSeconds:   todayEngineSeconds   ?? this.todayEngineSeconds,
+    ignitionRawReceived:  ignitionRawReceived  ?? this.ignitionRawReceived,
   );
 
-  bool get isMoving => status == VehicleStatus.moving;
-  bool get isIdle   => status == VehicleStatus.idle;
-  bool get isParked => status == VehicleStatus.parked;
+  bool get isMoving => status == VehicleStatus.moving && isOnline;
+  bool get isIdle   => status == VehicleStatus.idle   && isOnline;
+  bool get isParked => status == VehicleStatus.parked || !isOnline;
+  LatLng get displayPos => smoothPos;
+  double get todayEngineHours => todayEngineSeconds / 3600.0;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Icon cache key ────────────────────────────────────────────────────────────
+class _IconKey {
+  final String type;
+  final bool   active;
+  final String status;
+  final int    headingBucket;
+  const _IconKey(this.type, this.active, this.status, this.headingBucket);
+
+  @override
+  bool operator ==(Object o) =>
+      o is _IconKey && o.type == type && o.active == active &&
+      o.status == status && o.headingBucket == headingBucket;
+
+  @override
+  int get hashCode => Object.hash(type, active, status, headingBucket);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SCREEN
+// ═════════════════════════════════════════════════════════════════════════════
 class LiveTrackingScreen extends StatefulWidget {
   final String? selectedVehicleId;
-
   const LiveTrackingScreen({
     super.key,
     this.selectedVehicleId,
@@ -158,643 +830,1582 @@ class LiveTrackingScreen extends StatefulWidget {
 class _LiveTrackingScreenState extends State<LiveTrackingScreen>
     with TickerProviderStateMixin {
 
-  GoogleMapController? _mapController;
-  Timer?               _cameraTimer;
-  bool                 _iconsLoaded = false;
+  // ── FIX-11: WGS84 PASSTHROUGH ─────────────────────────────────────────────
+  static const bool _kDeviceUsesGcj02 = false;
+  static const _kA  = 6378245.0;
+  static const _kEE = 0.00669342162296594323;
 
-  final Map<String, _VState>           _states      = {};
-  final Map<String, Marker>            _markerCache = {};
-  final Map<String, BitmapDescriptor>  _icons       = {};
-  Set<Marker>? _markerSnapshot;
+  static bool _isOutOfChina(double lat, double lng) =>
+      lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271;
+
+  static double _transformLat(double x, double y) {
+    double ret = -100.0 + 2.0*x + 3.0*y + 0.2*y*y + 0.1*x*y + 0.2*math.sqrt(x.abs());
+    ret += (20.0*math.sin(6.0*x*math.pi) + 20.0*math.sin(2.0*x*math.pi)) * 2.0/3.0;
+    ret += (20.0*math.sin(y*math.pi) + 40.0*math.sin(y/3.0*math.pi)) * 2.0/3.0;
+    ret += (160.0*math.sin(y/12.0*math.pi) + 320*math.sin(y*math.pi/30.0)) * 2.0/3.0;
+    return ret;
+  }
+
+  static double _transformLng(double x, double y) {
+    double ret = 300.0 + x + 2.0*y + 0.1*x*x + 0.1*x*y + 0.1*math.sqrt(x.abs());
+    ret += (20.0*math.sin(6.0*x*math.pi) + 20.0*math.sin(2.0*x*math.pi)) * 2.0/3.0;
+    ret += (20.0*math.sin(x*math.pi) + 40.0*math.sin(x/3.0*math.pi)) * 2.0/3.0;
+    ret += (150.0*math.sin(x/12.0*math.pi) + 300.0*math.sin(x/30.0*math.pi)) * 2.0/3.0;
+    return ret;
+  }
+
+  static LatLng _gcj02ToWgs84(double lat, double lng) {
+    if (_isOutOfChina(lat, lng)) return LatLng(lat, lng);
+    double dLat = _transformLat(lng - 105.0, lat - 35.0);
+    double dLng = _transformLng(lng - 105.0, lat - 35.0);
+    final radLat = lat / 180.0 * math.pi;
+    double magic = math.sin(radLat);
+    magic = 1 - _kEE * magic * magic;
+    final sqrtMagic = math.sqrt(magic);
+    dLat = (dLat * 180.0) / (((_kA * (1 - _kEE)) / (magic * sqrtMagic)) * math.pi);
+    dLng = (dLng * 180.0) / ((_kA / sqrtMagic) * math.cos(radLat) * math.pi);
+    return LatLng(lat - dLat, lng - dLng);
+  }
+
+  static LatLng _applyOffset(double rawLat, double rawLng) {
+    if (_kDeviceUsesGcj02) return _gcj02ToWgs84(rawLat, rawLng);
+    return LatLng(rawLat, rawLng);
+  }
+
+  // ── FIX-12: IGNITION PARSER ───────────────────────────────────────────────
+  static (bool ignition, bool found) _parseIgnition(Map<String, dynamic> data) {
+    const ignitionKeys = [
+      'acc', 'ACC', 'accStatus', 'acc_status',
+      'ignition', 'IGN', 'ign', 'ignitionOn', 'ignition_on',
+      'ignitionStatus', 'ignition_status',
+      'engine', 'engineOn', 'engine_on', 'engineStatus', 'engine_status',
+      'power', 'powerOn', 'power_on',
+      'input1', 'INPUT1', 'io1', 'IO1', 'din1', 'DIN1',
+      'io239', 'io238', 'io85', 'io86', 'io24',
+      'vehicle_status', 'vehicleStatus', 'status_ignition',
+    ];
+    for (final k in ignitionKeys) {
+      final v = data[k];
+      if (v == null) continue;
+      if (v is bool) return (v, true);
+      if (v is int)  return (v == 1, true);
+      if (v is double) return (v >= 1.0, true);
+      final s = v.toString().toLowerCase().trim();
+      if (s == '1' || s == 'on'  || s == 'true'  || s == 'yes' ||
+          s == 'active' || s == 'running' || s == 'moving' || s == 'online') {
+        return (true, true);
+      }
+      if (s == '0' || s == 'off' || s == 'false' || s == 'no' ||
+          s == 'inactive' || s == 'stopped' || s == 'parked' || s == 'static') {
+        return (false, true);
+      }
+    }
+    for (final wrapper in ['io', 'params', 'data', 'attributes', 'ext']) {
+      final sub = data[wrapper];
+      if (sub is Map<String, dynamic>) {
+        final (ign, found) = _parseIgnition(sub);
+        if (found) return (ign, true);
+      }
+    }
+    return (false, false);
+  }
+
+  // ── FIX-13: PERSISTENT ENGINE HOURS ──────────────────────────────────────
+  SharedPreferences? _prefs;
+  final Map<String, int>      _todayEngineSecsLocal = {};
+  final Map<String, DateTime> _lastIgnOnTime        = {};
+  final Map<String, bool>     _prevIgnState         = {};
+
+  String _engineSecsKey(String vehicleId) {
+    final today = DateTime.now();
+    final d = '${today.year}-${today.month.toString().padLeft(2,'0')}-${today.day.toString().padLeft(2,'0')}';
+    return 'nviq_eng_secs_${vehicleId}_$d';
+  }
+
+  Future<void> _initPrefs() async {
+    try { _prefs = await SharedPreferences.getInstance(); } catch (e) {
+      debugPrint('⚠️ SharedPreferences init error: $e');
+    }
+  }
+
+  int _loadPersistedEngineSecs(String vehicleId) {
+    try { return _prefs?.getInt(_engineSecsKey(vehicleId)) ?? 0; } catch (_) { return 0; }
+  }
+
+  Future<void> _saveEngineSecs(String vehicleId, int secs) async {
+    try { await _prefs?.setInt(_engineSecsKey(vehicleId), secs); } catch (_) {}
+  }
+
+  void _tickEngineHours(String vehicleId) {
+    final current = _todayEngineSecsLocal[vehicleId] ?? _loadPersistedEngineSecs(vehicleId);
+    final newVal  = current + 1;
+    _todayEngineSecsLocal[vehicleId] = newVal;
+    _saveEngineSecs(vehicleId, newVal);
+    if (_states.containsKey(vehicleId)) {
+      _states[vehicleId] = _states[vehicleId]!.copyWith(todayEngineSeconds: newVal);
+    }
+  }
+
+  void _onIgnitionChanged(String vehicleId, bool nowOn) {
+    final wasOn = _prevIgnState[vehicleId] ?? false;
+    if (wasOn == nowOn) return;
+    _prevIgnState[vehicleId] = nowOn;
+    if (!nowOn) {
+      final last = _lastIgnOnTime[vehicleId];
+      if (last != null) {
+        final elapsed = DateTime.now().difference(last).inSeconds.clamp(0, _kPollMs ~/ 1000 * 2);
+        final current = _todayEngineSecsLocal[vehicleId] ?? _loadPersistedEngineSecs(vehicleId);
+        final newVal  = current + elapsed;
+        _todayEngineSecsLocal[vehicleId] = newVal;
+        _saveEngineSecs(vehicleId, newVal);
+        _lastIgnOnTime.remove(vehicleId);
+      }
+    } else {
+      _lastIgnOnTime[vehicleId] = DateTime.now();
+    }
+  }
+
+  // ── Map / markers ─────────────────────────────────────────────────────────
+  GoogleMapController? _mapCtrl;
+  Timer? _camTimer;
+  bool   _mapReady  = false;
+  bool   _followCam = true;
+
+  final Map<String, _VState>            _states      = {};
+  final Map<String, Marker>             _markerCache = {};
+  final Map<_IconKey, BitmapDescriptor> _iconCache   = {};
+  final Set<_IconKey>                   _building    = {};
+
+  Set<Marker>? _markerSnap;
   bool         _markersDirty = true;
+  Set<Circle>  _glowCircles  = {};
+  Set<Circle>  _accCircles   = {};
 
-  final Map<String, _Interpolator> _interpolators = {};
+  final Map<String, List<LatLng>> _trails    = {};
+  Set<Polyline>                   _polylines = {};
+  final Map<String, Marker>       _startPins = {};
+  BitmapDescriptor?               _startPinIcon;
+
+  final Map<String, List<_PositionRecord>> _liveRecords = {};
+
+  final Map<String, _KalmanLatLng>   _kalman     = {};
+  final Map<String, _HeadingCalc>    _headCalc   = {};
+  final Map<String, _CoordValidator> _validators = {};
+
+  // ── FIX-17: road-following interpolators (replace old _Interpolator map) ──
+  final Map<String, _RoadInterpolator> _roadInterps = {};
   Ticker? _ticker;
-  bool    _tickerRunning = false;
+
+  // ── FIX-15: last raw (Kalman) position per vehicle for road-snap delta ────
+  final Map<String, LatLng> _lastKalmanPos = {};
 
   String? _activeId;
-  bool    _panelExpanded  = false;
-  bool    _trafficEnabled = true;
-  int     _mapType        = 0;
-  bool    _sidebarVisible = false;
+  bool    _panelExpanded   = false;
+  bool    _trafficEnabled  = false;
+  int     _mapStyleIdx     = 0;
+  bool    _sidebarOpen     = false;
+  bool    _showStylePicker = false;
 
   late AnimationController _pulseCtrl;
-  late AnimationController _shimmerCtrl;
-  Timer?                   _driveTimer;
+  late AnimationController _glowCtrl;
+
+  Timer? _engineTimer;
+  Timer? _glowTimer;
+  Timer? _wanwayDataTimer;
+  Timer? _clockTimer;
   final ValueNotifier<void> _driveTick = ValueNotifier(null);
 
-  FleetProvider? _fleet;
+  FleetProvider?     _fleet;
+  late PersistentSyncService _persistentSync;
+  bool _coldStartHydrated = false;
 
-  static const _worldCenter = LatLng(20.0, 0.0);
-  static const _worldZoom   = 2.5;
+  static const _kFallbackCenter = LatLng(20.5937, 78.9629);
+  static const _kFallbackZoom   = 5.0;
 
-  // ── Vehicle type → asset path mapping ────────────────────────────────────────
-  // Place your images at: assets/vehicles/car.png, truck.png, etc.
-  static const _vehicleAssets = {
-    'car':       'assets/vehicles/car.png',
-    'truck':     'assets/vehicles/truck.png',
-    'bike':      'assets/vehicles/bike.png',
-    'auto':      'assets/vehicles/auto.png',
-    'bus':       'assets/vehicles/bus.png',
-    'van':       'assets/vehicles/van.png',
-    'ambulance': 'assets/vehicles/ambulance.png',
-    'tractor':   'assets/vehicles/tractor.png',
-  };
+  final Map<String, String> _geocodeCache    = {};
+  final Map<String, LatLng> _geocodeCachePos = {};
+  final Set<String>         _geocodeInFlight = {};
 
-  // Fallback accent colors per type (used only if asset fails to load)
-  static const _vehicleColors = {
-    'car':       _accentBlue,
-    'truck':     _statusOrange,
-    'bike':      _statusGreen,
-    'auto':      Color(0xffa78bfa),
-    'bus':       _statusRed,
-    'van':       Color(0xff06d6c8),
-    'ambulance': _statusRed,
-    'tractor':   Color(0xffb5e550),
-  };
+  List<GeofenceModel>     _geofences      = [];
+  final Map<String, bool> _geofenceInside = {};
 
-  // ── INIT ──────────────────────────────────────────────────────────────────────
-  @override
-  void initState() {
-    super.initState();
+  final Map<String, DateTime> _installDateCache   = {};
+  final Set<String>           _installDateFetched = {};
+  final Map<String, DateTime> _lastFixTimeCache   = {};
 
-    _pulseCtrl = AnimationController(
-      vsync: this, duration: const Duration(seconds: 2))..repeat(reverse: true);
-    _shimmerCtrl = AnimationController(
-      vsync: this, duration: const Duration(seconds: 3))..repeat();
+  final Map<String, double> _wanwayTodayKm      = {};
+  final Map<String, double> _wanwayTotalKm       = {};
+  final Map<String, double> _wanwayEngineHours   = {};
+  final Set<String>         _wanwayFetchInFlight = {};
 
-    _ticker = createTicker(_onTick);
+  final Map<String, double> _todayDistBaseline = {};
+  final Map<String, double> _todayDistGpsAccum = {};
 
-    _loadIcons();
+  // ── INIT ──────────────────────────────────────────────────────────────────
+ @override
+void initState() {
+  super.initState();
+  // Clear geocode cache on every launch so zoom=18 addresses are always fresh
+  _geocodeCache.clear();
+  _geocodeCachePos.clear();
+  _pulseCtrl = AnimationController(vsync: this, duration: const Duration(seconds: 2))
+      ..repeat(reverse: true);
+    _glowCtrl  = AnimationController(vsync: this, duration: const Duration(seconds: 2))
+      ..repeat(reverse: true);
+    _ticker = createTicker(_onTick)..start();
+    _preloadBaseIcons();
+    _startGlowAnimation();
+
+    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
-      _fleet = context.read<FleetProvider>();
+      await _initPrefs();
+
+      _persistentSync = PersistentSyncService();
+      try { await _persistentSync.initialize(); } catch (_) {}
+
+      _fleet    = context.read<FleetProvider>();
       _activeId = widget.selectedVehicleId ??
           (_fleet!.vehicles.isNotEmpty ? _fleet!.vehicles.first.id : null);
 
+      await _fetchAllWanwayData(_fleet!.vehicles);
       _seedStates(_fleet!.vehicles);
+      await _hydrateColdStartData(_fleet!.vehicles);
+      _fetchAllInstallDates(_fleet!.vehicles);
+      await _loadLastFixTimes(_fleet!.vehicles);
+      _startWanwayDataRefreshTimer();
       _fleet!.setVehicleMovementHandler(_onMovement);
-      _startDriveTimer();
-      _startTicker();
-
-      await _smartInitCamera();
+      _startEngineTimer();
+      _loadGeofences();
     });
   }
 
-  // ── TICKER ────────────────────────────────────────────────────────────────────
-  void _startTicker() {
-    if (!_tickerRunning) {
-      _ticker?.start();
-      _tickerRunning = true;
-    }
-  }
-
-  void _onTick(Duration elapsed) {
-    if (_interpolators.isEmpty) return;
-
-    bool anyActive   = false;
-    bool needsRebuild = false;
-
-    for (final entry in _interpolators.entries) {
-      final id     = entry.key;
-      final interp = entry.value;
-      final stillGoing = interp.tick();
-      if (stillGoing) anyActive = true;
-
-      final cached = _markerCache[id];
-      if (cached != null) {
-        final newMarker = cached.copyWith(
-          positionParam: interp.currentPos,
-          rotationParam: interp.currentHeading,
-        );
-        _markerCache[id]  = newMarker;
-        _markerSnapshot   = null;
-        needsRebuild      = true;
-      }
-    }
-
-    if (needsRebuild && mounted) {
-      setState(() {
-        _markerSnapshot = _markerCache.values.toSet();
-      });
-    }
-
-    if (!anyActive) {
-      _interpolators.removeWhere((_, v) => !v.tick());
-    }
-  }
-
-  // ── SMART CAMERA ──────────────────────────────────────────────────────────────
-  Future<void> _smartInitCamera() async {
-    if (!mounted) return;
-
-    if (_activeId != null) {
-      final s = _states[_activeId!];
-      if (s != null &&
-          !_isInvalidCoord(s.position.latitude, s.position.longitude)) {
-        _mapController?.animateCamera(CameraUpdate.newCameraPosition(
-          CameraPosition(target: s.position, zoom: 15.5, tilt: 30),
-        ));
-        return;
-      }
-
-      final vehicle = _fleet?.vehicles.cast<VehicleModel?>().firstWhere(
-        (v) => v?.id == _activeId, orElse: () => null);
-      if (vehicle != null &&
-          vehicle.lat != null && vehicle.lng != null &&
-          !_isInvalidCoord(vehicle.lat!, vehicle.lng!)) {
-        _mapController?.animateCamera(CameraUpdate.newCameraPosition(
-          CameraPosition(
-            target: LatLng(vehicle.lat!, vehicle.lng!),
-            zoom: 15.5, tilt: 20),
-        ));
-        return;
-      }
-    }
-
-    if (_fleet != null) {
-      for (final v in _fleet!.vehicles) {
-        final s = _states[v.id];
-        if (s != null &&
-            !_isInvalidCoord(s.position.latitude, s.position.longitude)) {
-          _mapController?.animateCamera(CameraUpdate.newCameraPosition(
-            CameraPosition(target: s.position, zoom: 13)));
-          return;
+  void _startEngineTimer() {
+    _engineTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      bool anyChanged = false;
+      for (final k in _states.keys.toList()) {
+        final s = _states[k]!;
+        if (s.ignitionOn && s.isOnline) {
+          _tickEngineHours(k);
+          anyChanged = true;
         }
-        if (v.lat != null && v.lng != null &&
-            !_isInvalidCoord(v.lat!, v.lng!)) {
-          _mapController?.animateCamera(CameraUpdate.newCameraPosition(
-            CameraPosition(target: LatLng(v.lat!, v.lng!), zoom: 13)));
-          return;
+        if (!s.ignitionOn && !s.isMoving) {
+          _states[k] = s.copyWith(parkedFor: s.parkedFor + const Duration(seconds: 1));
         }
       }
-    }
-
-    _mapController?.animateCamera(CameraUpdate.newCameraPosition(
-      const CameraPosition(target: _worldCenter, zoom: _worldZoom)));
+      if (anyChanged) _driveTick.value = null;
+    });
   }
 
-  bool _isInvalidCoord(double lat, double lng) {
-    if (lat == 0.0 && lng == 0.0) return true;
-    if (lat.isNaN || lng.isNaN || lat.isInfinite || lng.isInfinite) return true;
-    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return true;
-    return false;
-  }
-
-  // ── SEED STATES ───────────────────────────────────────────────────────────────
-  void _seedStates(List<VehicleModel> vehicles) {
-    bool dirty = false;
+  // ── Install date ──────────────────────────────────────────────────────────
+  Future<void> _fetchAllInstallDates(List<VehicleModel> vehicles) async {
     for (final v in vehicles) {
-      if (!_states.containsKey(v.id)) {
-        dirty = true;
-        final lat = v.lat ?? 0.0;
-        final lng = v.lng ?? 0.0;
-        _states[v.id] = _VState(
-          position:  LatLng(lat, lng),
-          heading:   v.heading,
-          speed:     v.speed,
-          status:    v.status,
-          lastSeen:  v.lastUpdate,
-        );
-      }
-    }
-    if (dirty) {
-      _markersDirty   = true;
-      _markerSnapshot = null;
+      if (!_installDateFetched.contains(v.id)) _fetchInstallDate(v);
     }
   }
 
-  // ── ON MOVEMENT ───────────────────────────────────────────────────────────────
-  void _onMovement(Map<String, dynamic> data) {
-    if (!mounted) return;
-    final id = data['id']?.toString() ?? data['vehicleId']?.toString() ?? '';
-    if (id.isEmpty) return;
+  Future<void> _fetchInstallDate(VehicleModel v) async {
+    if (_installDateFetched.contains(v.id)) return;
+    _installDateFetched.add(v.id);
+    try {
+      final raw        = await _fleet?.fetchDeviceInfo(v.id);
+      final deviceInfo = raw is Map<String, dynamic> ? raw : null;
+      if (deviceInfo != null) {
+        final installTs = _firstStr(deviceInfo, const [
+          'activationTime', 'registrationTime', 'installDate', 'install_date',
+          'deviceRegistered', 'firstSeen', 'created_at', 'createdAt',
+          'addTime', 'add_time', 'activateTime', 'activate_time',
+        ]);
+        if (installTs != null) {
+          final parsed = _parseTimestamp(installTs);
+          if (parsed != null) {
+            _installDateCache[v.id] = parsed;
+            if (_states.containsKey(v.id)) {
+              _states[v.id] = _states[v.id]!.copyWith(installDate: parsed);
+            }
+            if (mounted) setState(() {});
+          }
+        }
+      }
+    } catch (e) { debugPrint('⚠️ Install date fetch error for ${v.id}: $e'); }
+  }
 
-    double? parse(dynamic v) {
-      if (v == null) return null;
-      if (v is num) return v.toDouble();
-      return double.tryParse(v.toString());
+  DateTime? _parseTimestamp(String raw) {
+    final iso = DateTime.tryParse(raw);
+    if (iso != null) return iso.toLocal();
+    final ms = int.tryParse(raw);
+    if (ms != null) {
+      if (ms > 1000000000000) return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+      if (ms > 1000000000)    return DateTime.fromMillisecondsSinceEpoch(ms * 1000, isUtc: true).toLocal();
     }
+    return null;
+  }
 
-    final lat     = parse(data['lat']     ?? data['latitude']);
-    final lng     = parse(data['lng']     ?? data['longitude']);
-    final heading = parse(data['heading']) ?? 0.0;
-    final speed   = parse(data['speed'])   ?? 0.0;
+  // ── Last fix times ────────────────────────────────────────────────────────
+  Future<void> _loadLastFixTimes(List<VehicleModel> vehicles) async {
+    try {
+      final dynamic summaries = await _callGetSummaries();
+      if (summaries is Map) {
+        for (final v in vehicles) {
+          try {
+            final dynamic summary = summaries[v.id];
+            if (summary == null) continue;
+            DateTime? lastFix;
+            try { lastFix = summary.lastGpsTime  as DateTime?; } catch (_) {}
+            try { lastFix ??= summary.lastSeenTime as DateTime?; } catch (_) {}
+            try { lastFix ??= summary.lastUpdate   as DateTime?; } catch (_) {}
+            if (lastFix != null) {
+              _lastFixTimeCache[v.id] = lastFix;
+              if (_states.containsKey(v.id)) {
+                _states[v.id] = _states[v.id]!.copyWith(lastFixTime: lastFix);
+              }
+            }
+          } catch (_) {}
+        }
+        if (mounted) setState(() {});
+      }
+    } catch (e) { debugPrint('⚠️ Last fix time load error: $e'); }
+  }
 
-    // GPS quality fields from server payload
-    final satellites = (data['satellites'] as num?)?.toInt() ??
-                       (data['gpsSatellites'] as num?)?.toInt() ?? 0;
-    final accuracy   = parse(data['accuracy'] ?? data['gpsAccuracy']) ?? 0.0;
+  Future<dynamic> _callGetSummaries() async {
+    try { return await (_persistentSync as dynamic).getAllVehicleSummaries(); }
+    catch (_) { return null; }
+  }
 
-    if (lat == null || lng == null) return;
-    if (_isInvalidCoord(lat, lng)) return;
+  // ── Wanway data ───────────────────────────────────────────────────────────
+  Future<void> _fetchAllWanwayData(List<VehicleModel> vehicles) async {
+    await Future.wait(vehicles.map(_fetchWanwayDataForVehicle));
+  }
 
-    final newPos = LatLng(lat, lng);
-    final prev   = _states[id];
+  Future<void> _fetchWanwayDataForVehicle(VehicleModel v) async {
+    if (_wanwayFetchInFlight.contains(v.id)) return;
+    _wanwayFetchInFlight.add(v.id);
+    try {
+      final today  = DateTime.now();
+      final report = await _fleet?.fetchMileageReport(v.id, today);
+      if (report != null) {
+        bool updated = false;
+        double todayKm = 0.0;
+        try { todayKm = (report.todayDistanceKm as num?)?.toDouble() ?? 0.0; } catch (_) {}
+        if (todayKm == 0.0) { try { todayKm = (report.dailyDistance as num?)?.toDouble() ?? 0.0; } catch (_) {} }
+        if (todayKm == 0.0) { try { todayKm = (report.distanceToday as num?)?.toDouble() ?? 0.0; } catch (_) {} }
 
-    // Session distance (accumulated since app open)
-    double newDist = prev?.distanceKm ?? 0.0;
-    if (prev != null &&
-        !_isInvalidCoord(prev.position.latitude, prev.position.longitude)) {
-      newDist += _haversine(prev.position, newPos);
+        double totalKm = 0.0;
+        try { totalKm = (report.totalDistanceKm as num?)?.toDouble() ?? 0.0; } catch (_) {}
+        if (totalKm == 0.0) { try { totalKm = (report.odometer    as num?)?.toDouble() ?? 0.0; } catch (_) {} }
+        if (totalKm == 0.0) { try { totalKm = (report.odometerKm  as num?)?.toDouble() ?? 0.0; } catch (_) {} }
+
+        double backendEngHrs = 0.0;
+        try { backendEngHrs = (report.engineHours as num?)?.toDouble() ?? 0.0; } catch (_) {}
+        if (backendEngHrs == 0.0) { try { backendEngHrs = (report.totalEngineHours as num?)?.toDouble() ?? 0.0; } catch (_) {} }
+        if (backendEngHrs == 0.0) { try { backendEngHrs = (report.runningHours as num?)?.toDouble() ?? 0.0; } catch (_) {} }
+
+        if (todayKm > 0) {
+          final prevBaseline = _todayDistBaseline[v.id] ?? 0.0;
+          if (todayKm > prevBaseline) {
+            _todayDistBaseline[v.id] = todayKm;
+            _todayDistGpsAccum[v.id] = 0.0;
+          }
+          _wanwayTodayKm[v.id] = todayKm;
+          updated = true;
+        }
+        if (totalKm > 0) { _wanwayTotalKm[v.id] = totalKm; updated = true; }
+        if (backendEngHrs > 0) {
+          _wanwayEngineHours[v.id] = backendEngHrs;
+          final backendSecs = (backendEngHrs * 3600).round();
+          final localSecs   = _loadPersistedEngineSecs(v.id);
+          if (backendSecs > localSecs) {
+            _todayEngineSecsLocal[v.id] = backendSecs;
+            _saveEngineSecs(v.id, backendSecs);
+          }
+          updated = true;
+        }
+        if (updated && _states.containsKey(v.id)) {
+          final engineSecs = _todayEngineSecsLocal[v.id] ?? _loadPersistedEngineSecs(v.id);
+          _states[v.id] = _states[v.id]!.copyWith(
+            todayDistanceKm:      todayKm  > 0 ? todayKm  : null,
+            totalDistanceKm:      totalKm  > 0 ? totalKm  : null,
+            todayEngineSeconds:   engineSecs,
+            todayDistFromBackend: todayKm  > 0,
+          );
+          if (mounted) setState(() {});
+        }
+      }
+    } catch (e) { debugPrint('⚠️ Wanway data fetch error for ${v.id}: $e'); }
+    finally { _wanwayFetchInFlight.remove(v.id); }
+  }
+
+  void _startWanwayDataRefreshTimer() {
+    _wanwayDataTimer?.cancel();
+    _wanwayDataTimer = Timer.periodic(
+      const Duration(milliseconds: _kWanwayDataRefreshMs), (_) {
+        if (!mounted || _fleet == null) return;
+        _fetchAllWanwayData(_fleet!.vehicles);
+      });
+  }
+
+  // ── Cold-start hydration ──────────────────────────────────────────────────
+  Future<void> _hydrateColdStartData(List<VehicleModel> vehicles) async {
+    if (_coldStartHydrated) return;
+    _coldStartHydrated = true;
+    try {
+      final dynamic summaries = await _callGetSummaries();
+      if (summaries is! Map) return;
+      bool anyUpdated = false;
+      for (final v in vehicles) {
+        try {
+          final dynamic summary = summaries[v.id];
+          if (summary == null) continue;
+          final existing = _states[v.id];
+          if (existing == null) continue;
+          double? totalOdo, todayDist; int? lastSats;
+          try { totalOdo  = (summary.totalOdometerKm    as num?)?.toDouble(); } catch (_) {}
+          try { todayDist = (summary.todayDistanceKm    as num?)?.toDouble(); } catch (_) {}
+          try { lastSats  = (summary.lastSatelliteCount as num?)?.toInt();    } catch (_) {}
+          final needsOdo   = existing.totalDistanceKm == 0.0 && (totalOdo  ?? 0) > 0;
+          final needsToday = existing.todayDistanceKm == 0.0 && !existing.todayDistFromBackend && (todayDist ?? 0) > 0;
+          final needsSats  = existing.gpsSatellites   == 0   && (lastSats  ?? 0) > 0;
+          final persistedSecs = _loadPersistedEngineSecs(v.id);
+          _todayEngineSecsLocal[v.id] = persistedSecs;
+          if (needsOdo || needsToday || needsSats || persistedSecs > 0) {
+            _states[v.id] = existing.copyWith(
+              totalDistanceKm:    needsOdo   ? totalOdo  : null,
+              todayDistanceKm:    needsToday ? todayDist : null,
+              gpsSatellites:      needsSats  ? lastSats  : null,
+              todayEngineSeconds: persistedSecs > 0 ? persistedSecs : null,
+            );
+            anyUpdated = true;
+          }
+        } catch (_) {}
+      }
+      if (anyUpdated && mounted) setState(() {});
+    } catch (e) { debugPrint('⚠️ Cold start hydration error: $e'); }
+  }
+
+  // ── Glow animation ────────────────────────────────────────────────────────
+  void _startGlowAnimation() {
+    _glowTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      if (!mounted) return;
+      _rebuildGlowCircles();
+    });
+  }
+
+  void _rebuildGlowCircles() {
+    if (_activeId == null) return;
+    final s = _states[_activeId!];
+    if (s == null || !s.isMoving) {
+      if (_glowCircles.isNotEmpty) setState(() => _glowCircles = {});
+      return;
     }
-
-    // Today distance — prefer server value, fallback to accumulated
-    final serverTodayKm = parse(data['todayDistance'] ?? data['todayKm']);
-    final newTodayKm    = serverTodayKm ?? (prev?.todayDistanceKm ?? 0.0) + (newDist - (prev?.distanceKm ?? 0.0)).clamp(0.0, double.infinity);
-
-    // Odometer / total distance — prefer server
-    final serverTotalKm = parse(data['totalDistance'] ?? data['odometerKm']);
-    final newTotalKm    = serverTotalKm ?? prev?.totalDistanceKm ?? 0.0;
-
-    // Max speed
-    final prevMax   = prev?.maxSpeedKmh ?? 0.0;
-    final newMaxSpd = speed > prevMax ? speed : prevMax;
-
-    // Stop count — bumped when transitioning from moving→idle/parked
-    int newStops = prev?.stopCount ?? 0;
-    final wasMoving = prev?.isMoving ?? false;
-    if (wasMoving && speed <= 2) newStops++;
-
-    VehicleStatus st = prev?.status ?? VehicleStatus.idle;
-    final stStr = data['status']?.toString().toLowerCase() ?? '';
-    if (stStr.isNotEmpty) {
-      st = VehicleStatus.values.firstWhere(
-        (e) => e.name.toLowerCase() == stStr,
-        orElse: () => speed > 2 ? VehicleStatus.moving : VehicleStatus.idle,
-      );
-    } else {
-      st = speed > 2 ? VehicleStatus.moving : VehicleStatus.idle;
-    }
-
-    _states[id] = (prev ?? _VState(
-      position: newPos, heading: heading, speed: speed,
-      status: st, lastSeen: DateTime.now(),
-    )).copyWith(
-      position:        newPos,
-      heading:         heading,
-      speed:           speed,
-      status:          st,
-      lastSeen:        DateTime.now(),
-      distanceKm:      newDist,
-      todayDistanceKm: newTodayKm,
-      totalDistanceKm: newTotalKm,
-      gpsSatellites:   satellites,
-      gpsAccuracy:     accuracy,
-      maxSpeedKmh:     newMaxSpd,
-      stopCount:        newStops,
+    final pos   = s.smoothPos;
+    final color = vehicleTypeColor(
+      _fleet?.vehicles.cast<VehicleModel?>()
+          .firstWhere((v) => v?.id == _activeId, orElse: () => null)
+          ?.vehicleTypeKey ?? 'car',
     );
-
-    _startOrUpdateInterpolator(id, prev?.position ?? newPos,
-        prev?.heading ?? heading, newPos, heading);
-
-    if (id == _activeId) _debouncedCamera(newPos);
-    if (mounted) setState(() {});
+    final pulse = _glowCtrl.value;
+    setState(() {
+      _glowCircles = {
+        Circle(circleId: const CircleId('glow_outer'), center: pos,
+            radius: 28 + 14 * pulse,
+            fillColor:   color.withOpacity(0.08 + 0.06 * pulse),
+            strokeColor: color.withOpacity(0.20 + 0.15 * pulse), strokeWidth: 1),
+        Circle(circleId: const CircleId('glow_inner'), center: pos,
+            radius: 14 + 6 * pulse,
+            fillColor:   color.withOpacity(0.12 + 0.08 * pulse),
+            strokeColor: color.withOpacity(0.35 + 0.20 * pulse), strokeWidth: 2),
+      };
+    });
   }
 
-  // ── INTERPOLATOR MANAGEMENT ───────────────────────────────────────────────────
-  void _startOrUpdateInterpolator(
-      String id, LatLng from, double fromH, LatLng to, double toH) {
-
-    if (_isSameCoord(from, to) && (fromH - toH).abs() < 0.5) return;
-
-    final existing = _interpolators[id];
-    if (existing != null) {
-      existing.retarget(to, toH);
-    } else {
-      _interpolators[id] = _Interpolator(
-        fromPos:     from,
-        toPos:       to,
-        fromHeading: fromH,
-        toHeading:   toH,
-        startMs:     DateTime.now().millisecondsSinceEpoch,
-        durationMs:  _kPollIntervalMs,
-      );
-    }
-
-    _ensureMarkerExists(id);
-    _startTicker();
-  }
-
-  bool _isSameCoord(LatLng a, LatLng b) =>
-      (a.latitude - b.latitude).abs() < 0.000001 &&
-      (a.longitude - b.longitude).abs() < 0.000001;
-
-  void _ensureMarkerExists(String id) {
-    if (_markerCache.containsKey(id)) return;
-    _markersDirty = true;
-  }
-
-  void _invalidateMarker(String id) {
-    _markerCache.remove(id);
-    _markersDirty   = true;
-    _markerSnapshot = null;
-  }
-
-  // ── BUILD MARKERS ─────────────────────────────────────────────────────────────
-  Set<Marker> _getMarkers(List<VehicleModel> vehicles) {
-    if (!_markersDirty && _markerSnapshot != null) return _markerSnapshot!;
-
-    for (final v in vehicles) {
-      if (_markerCache.containsKey(v.id)) continue;
-
-      final s      = _states[v.id];
-      final interp = _interpolators[v.id];
-
-      final pos = interp?.currentPos ??
-          ((s != null &&
-                  !_isInvalidCoord(
-                      s.position.latitude, s.position.longitude))
-              ? s.position
-              : (v.lat != null &&
-                      v.lng != null &&
-                      !_isInvalidCoord(v.lat!, v.lng!))
-                  ? LatLng(v.lat!, v.lng!)
-                  : null);
-
-      if (pos == null) continue;
-
-      final rot  = interp?.currentHeading ?? s?.heading ?? v.heading;
-      final icon = _iconsLoaded
-          ? (_icons[v.vehicleTypeKey] ?? _fallbackIcon(v.vehicleTypeKey))
-          : BitmapDescriptor.defaultMarker;
-
-      _markerCache[v.id] = Marker(
-        markerId:   MarkerId(v.id),
-        position:   pos,
-        rotation:   rot,
-        icon:       icon,
-        anchor:     const Offset(0.5, 0.5),
-        flat:       true,
-        zIndex:     v.id == _activeId ? 2 : 1,
-        onTap:      () => _selectVehicle(v),
-        infoWindow: InfoWindow(
-          title:   v.displayName,
-          snippet: '${s?.speed.toStringAsFixed(0) ?? '0'} km/h'
-                   '${v.pocName != null ? " · ${v.pocName}" : ""}',
-        ),
-      );
-    }
-
-    _markersDirty   = false;
-    _markerSnapshot = _markerCache.values.toSet();
-    return _markerSnapshot!;
-  }
-
-  BitmapDescriptor _fallbackIcon(String typeKey) =>
-      BitmapDescriptor.defaultMarkerWithHue(switch (typeKey) {
-        'truck'     => BitmapDescriptor.hueOrange,
-        'bike'      => BitmapDescriptor.hueGreen,
-        'auto'      => BitmapDescriptor.hueViolet,
-        'bus'       => BitmapDescriptor.hueRed,
-        'van'       => BitmapDescriptor.hueCyan,
-        'ambulance' => BitmapDescriptor.hueRed,
-        'tractor'   => BitmapDescriptor.hueYellow,
-        _           => BitmapDescriptor.hueBlue,
-      });
-
-  // ── ICON LOADING — asset images with drawn fallback ───────────────────────────
-  Future<void> _loadIcons() async {
-    for (final entry in _vehicleAssets.entries) {
-      final typeKey   = entry.key;
-      final assetPath = entry.value;
-      try {
-        // Try loading from your assets folder first
-        _icons[typeKey] = await BitmapDescriptor.fromAssetImage(
-          const ImageConfiguration(size: Size(56, 56)),
-          assetPath,
-        );
-      } catch (_) {
-        // Asset not found — fall back to the drawn circle icon
-        _icons[typeKey] = await _drawIcon(
-          _vehicleColors[typeKey] ?? _accentBlue,
-        );
+  Future<void> _preloadBaseIcons() async {
+    const types    = ['car','truck','bike','auto','bus','van','ambulance','tractor'];
+    const statuses = ['moving','idle','offline'];
+    const actives  = [false, true];
+    for (final type in types) {
+      final color = vehicleTypeColor(type);
+      for (final active in actives) {
+        for (final status in statuses) {
+          final key = _IconKey(type, active, status, 0);
+          if (!_iconCache.containsKey(key)) {
+            _building.add(key);
+            final desc = await _PngMapIcon.build(
+                type: type, bodyColor: color, active: active,
+                statusKey: status, headingDeg: 0);
+            _iconCache[key] = desc;
+            _building.remove(key);
+          }
+        }
       }
     }
+    _startPinIcon ??= await _drawStartPin();
     if (!mounted) return;
-    _iconsLoaded    = true;
-    _markerCache.clear();
-    _markersDirty   = true;
-    _markerSnapshot = null;
+    _markerCache.clear(); _markersDirty = true; _markerSnap = null;
     setState(() {});
   }
 
-  Future<BitmapDescriptor> _drawIcon(Color color) async {
-    const sz = 160;
+  BitmapDescriptor _iconFor(String type, bool active, String status, double heading) {
+    final bucket = (((heading % 360) / 5).round() * 5) % 360;
+    final key    = _IconKey(type, active, status, bucket);
+    if (_iconCache.containsKey(key)) return _iconCache[key]!;
+    final baseKey = _IconKey(type, active, status, 0);
+    final base    = _iconCache[baseKey] ?? BitmapDescriptor.defaultMarker;
+    if (!_building.contains(key)) {
+      _building.add(key);
+      _PngMapIcon.build(
+        type: type, bodyColor: vehicleTypeColor(type),
+        active: active, statusKey: status, headingDeg: bucket.toDouble(),
+      ).then((desc) {
+        if (!mounted) return;
+        _iconCache[key] = desc;
+        _building.remove(key);
+        _markerCache.removeWhere((id, _) => _states[id] != null);
+        _markersDirty = true; _markerSnap = null;
+        setState(() {});
+      });
+    }
+    return base;
+  }
+
+  Future<BitmapDescriptor> _drawStartPin() async {
+    const sz = 48.0; const cx = sz / 2;
     final rec    = ui.PictureRecorder();
     final canvas = Canvas(rec);
-    const cx = sz / 2.0;
-
-    canvas.drawCircle(
-      const Offset(cx, cx), sz * 0.46,
-      Paint()
-        ..color      = color.withOpacity(0.20)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 22),
-    );
-    canvas.drawCircle(
-      const Offset(cx, cx), sz * 0.40,
-      Paint()
-        ..color       = color.withOpacity(0.55)
-        ..style       = PaintingStyle.stroke
-        ..strokeWidth = 3.5,
-    );
-    canvas.drawCircle(
-      const Offset(cx, cx), sz * 0.34,
-      Paint()
-        ..color       = color.withOpacity(0.30)
-        ..style       = PaintingStyle.stroke
-        ..strokeWidth = 1.5,
-    );
-    canvas.drawCircle(
-      const Offset(cx, cx), sz * 0.32,
-      Paint()
-        ..shader = ui.Gradient.radial(
-          Offset(sz * 0.38, sz * 0.32), sz * 0.32,
-          [
-            Color.lerp(color, Colors.white, 0.35)!,
-            color,
-            color.withOpacity(0.70),
-          ],
-          [0.0, 0.55, 1.0],
-        ),
-    );
-    final arrowPath = Path()
-      ..moveTo(cx, sz * 0.14)
-      ..lineTo(cx + sz * 0.10, sz * 0.36)
-      ..lineTo(cx - sz * 0.10, sz * 0.36)
-      ..close();
-    canvas.drawPath(arrowPath,
-      Paint()..color = Colors.white.withOpacity(0.88));
-    canvas.drawCircle(
-      Offset(cx - sz * 0.10, sz * 0.30), sz * 0.09,
-      Paint()..color = Colors.white.withOpacity(0.35));
-
-    final img   = await rec.endRecording().toImage(sz, sz);
+    canvas.drawCircle(Offset(cx, cx), sz * 0.46,
+        Paint()..color = _startColor.withOpacity(0.30)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 10));
+    canvas.drawCircle(Offset(cx, cx), sz * 0.37, Paint()..color = _startColor);
+    canvas.drawCircle(Offset(cx, cx), sz * 0.37,
+        Paint()..color = Colors.white.withOpacity(0.30)
+          ..style = PaintingStyle.stroke..strokeWidth = 2);
+    canvas.drawCircle(Offset(cx, cx), sz * 0.15, Paint()..color = Colors.white.withOpacity(0.90));
+    final img   = await rec.endRecording().toImage(sz.toInt(), sz.toInt());
     final bytes = await img.toByteData(format: ui.ImageByteFormat.png);
     return BitmapDescriptor.fromBytes(bytes!.buffer.asUint8List());
   }
 
-  // ── CAMERA ────────────────────────────────────────────────────────────────────
-  void _debouncedCamera(LatLng target) {
-    _cameraTimer?.cancel();
-    _cameraTimer = Timer(const Duration(milliseconds: 800), () {
-      if (!mounted) return;
-      _mapController?.animateCamera(CameraUpdate.newLatLng(target));
-    });
+  // ── FIX-17: Ticker — walk markers along road path ─────────────────────────
+  void _onTick(Duration _) {
+    if (_roadInterps.isEmpty) return;
+    final dead = <String>[]; bool anyAlive = false;
+    for (final e in _roadInterps.entries) {
+      final alive = e.value.tick();
+      final m = _markerCache[e.key];
+      if (m != null) {
+        _markerCache[e.key] = m.copyWith(positionParam: e.value.currentPos);
+      }
+      if (!alive) dead.add(e.key); else anyAlive = true;
+    }
+    for (final k in dead) _roadInterps.remove(k);
+    if (mounted && anyAlive) setState(() => _markerSnap = _markerCache.values.toSet());
   }
 
-  void _startDriveTimer() {
-    _driveTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted) return;
-      for (final key in _states.keys.toList()) {
-        final s = _states[key]!;
-        if (s.isMoving) {
-          _states[key] = s.copyWith(
-            driveTime: s.driveTime + const Duration(seconds: 1));
+  // ── Geocode ───────────────────────────────────────────────────────────────
+Future<void> _updateLiveAddress(String vehicleId, double lat, double lng) async {
+    if (lat == 0.0 || lng == 0.0) return;
+    final cacheKey = '$vehicleId|${lat.toStringAsFixed(5)}|${lng.toStringAsFixed(5)}';
+
+    // Invalidate cache if address looks incomplete (no building/road name detail)
+    if (_geocodeCache.containsKey(cacheKey)) {
+      final existing = _geocodeCache[cacheKey]!;
+      final hasDetail = existing.contains(RegExp(r'[A-Z][a-z]+ (Road|Marg|Street|Lane|Path|Way|Avenue|Chowk|Nagar|Vihar|Enclave|Colony|Greens|Garden|Park|Sector \d+[A-Z]?,)'));
+      final hasPostcode = existing.contains(RegExp(r'\d{6}'));
+      if (!hasDetail || !hasPostcode) {
+        // Old incomplete cache — delete and re-fetch
+        _geocodeCache.remove(cacheKey);
+        _geocodeCachePos.remove(cacheKey);
+      }
+    }
+
+    if (_geocodeCache.containsKey(cacheKey)) {
+      final cached = _geocodeCache[cacheKey]!;
+      final currentLive = _fleet?.vehicles.cast<VehicleModel?>()
+          .firstWhere((v) => v?.id == vehicleId, orElse: () => null)?.liveAddress;
+      if (currentLive != cached) {
+        _fleet?.updateVehicleLiveAddress(vehicleId, cached);
+        if (mounted) setState(() {});
+      }
+      return;
+    }  
+    final currentPos = LatLng(lat, lng);
+    final staleKeys  = _geocodeCachePos.entries
+        .where((e) => e.key.startsWith('$vehicleId|') && _haversineKm(e.value, currentPos) > 0.5)
+        .map((e) => e.key).toList();
+    for (final k in staleKeys) { _geocodeCache.remove(k); _geocodeCachePos.remove(k); }
+    if (_geocodeInFlight.contains(vehicleId)) return;
+    _geocodeInFlight.add(vehicleId);
+    try {
+      final uri  = Uri.parse(
+          'https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lng&format=json&zoom=18&addressdetails=1');
+      final resp = await http.get(uri, headers: {
+        'User-Agent': 'NVIQFleetTracker/2.5 (live-tracking)',
+        'Accept-Language': 'en',
+      }).timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200) return;
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      String address = '';
+      if (body.containsKey('address')) {
+       final a = body['address'] as Map<String, dynamic>;
+ 
+      // LAYER 1: Specific place (building/amenity/residential)
+      final building = a['building'] as String?;
+      final amenity = a['amenity'] as String?;
+      final residential = a['residential'] as String?;
+      final shop = a['shop'] as String?;
+      final office = a['office'] as String?;
+ 
+      // LAYER 2: Street/Road details
+      final houseNumber = a['house_number'] as String?;
+      final road = a['road'] as String?;
+      final footway = a['footway'] as String?;
+      final path = a['path'] as String?;
+      final street = a['street'] as String?;
+ 
+      // LAYER 3: Neighborhood/Colony/Sector
+      final suburb = a['suburb'] as String? ??
+          a['neighbourhood'] as String? ??
+          a['quarter'] as String? ??
+          a['allotments'] as String?;
+      final residential_area = a['residential_area'] as String?;
+ 
+      // LAYER 4: Village/Township/Locality
+      final village = a['village'] as String?;
+      final townshipOrArea = a['locality'] as String? ??
+          a['hamlet'] as String? ??
+          a['isolated_dwelling'] as String?;
+ 
+      // LAYER 5: City/District hierarchy
+      final cityDistrict = a['city_district'] as String?;
+      final city = a['city'] as String? ??
+          a['town'] as String? ??
+          a['county'] as String?;
+ 
+      // LAYER 6: State/Region
+      final state = a['state'] as String?;
+      final region = a['region'] as String?;
+ 
+      // LAYER 7: Postal code
+      final postcode = a['postcode'] as String?;
+ 
+      // LAYER 8: Country
+      final country = a['country'] as String?;
+// Build the most specific address possible (like iOPGPS)
+final placeName = building ?? amenity ?? residential;
+final streetAddr = (houseNumber != null && road != null)
+    ? '$houseNumber, $road'
+    : road;
+
+ // BUILD HIERARCHICAL ADDRESS (SPECIFIC → GENERAL)
+ 
+      final parts = <String>[];
+ 
+      // 1️⃣ BUILDING / LANDMARK LEVEL
+      if (building != null && building.isNotEmpty) {
+        parts.add(building);
+      } else if (amenity != null && amenity.isNotEmpty) {
+        parts.add(amenity);
+      } else if (shop != null && shop.isNotEmpty) {
+        parts.add(shop);
+      } else if (office != null && office.isNotEmpty) {
+        parts.add(office);
+      } else if (residential != null && residential.isNotEmpty) {
+        parts.add(residential);
+      }
+ 
+      // 2️⃣ STREET ADDRESS LEVEL
+      if (houseNumber != null && houseNumber.isNotEmpty) {
+        if (road != null && road.isNotEmpty) {
+          parts.add('$houseNumber $road');
+        } else if (street != null && street.isNotEmpty) {
+          parts.add('$houseNumber $street');
+        } else if (footway != null && footway.isNotEmpty) {
+          parts.add('$houseNumber $footway');
+        } else if (path != null && path.isNotEmpty) {
+          parts.add('$houseNumber $path');
+        } else {
+          parts.add(houseNumber);
+        }
+      } else {
+        if (road != null && road.isNotEmpty) {
+          parts.add(road);
+        } else if (street != null && street.isNotEmpty) {
+          parts.add(street);
+        } else if (footway != null && footway.isNotEmpty) {
+          parts.add(footway);
+        } else if (path != null && path.isNotEmpty) {
+          parts.add(path);
         }
       }
-      _driveTick.value = null;
-    });
+ 
+      // 3️⃣ RESIDENTIAL AREA / COLONY / SECTOR LEVEL
+      if (residential_area != null &&
+          residential_area.isNotEmpty &&
+          !parts.contains(residential_area)) {
+        parts.add(residential_area);
+      }
+ 
+      if (suburb != null &&
+          suburb.isNotEmpty &&
+          !parts.contains(suburb)) {
+        parts.add(suburb);
+      }
+ 
+      // 4️⃣ VILLAGE / TOWNSHIP / LOCALITY
+      if (village != null &&
+          village.isNotEmpty &&
+          !parts.contains(village)) {
+        parts.add(village);
+      }
+ 
+      if (townshipOrArea != null &&
+          townshipOrArea.isNotEmpty &&
+          !parts.contains(townshipOrArea)) {
+        parts.add(townshipOrArea);
+      }
+ 
+      // 5️⃣ CITY DISTRICT (if distinct from city)
+      if (cityDistrict != null &&
+          cityDistrict.isNotEmpty &&
+          cityDistrict != city &&
+          !parts.contains(cityDistrict)) {
+        parts.add(cityDistrict);
+      }
+ 
+      // 6️⃣ CITY / TOWN
+      if (city != null && city.isNotEmpty && !parts.contains(city)) {
+        parts.add(city);
+      }
+ 
+      // 7️⃣ STATE / REGION
+      if (state != null && state.isNotEmpty && !parts.contains(state)) {
+        parts.add(state);
+      } else if (region != null && region.isNotEmpty && !parts.contains(region)) {
+        parts.add(region);
+      }
+ 
+      // 8️⃣ POSTAL CODE (CRITICAL for India)
+      if (postcode != null && postcode.isNotEmpty) {
+        parts.add(postcode);
+      }
+ 
+      // 9️⃣ COUNTRY (optional)
+      // Uncomment if needed:
+      // if (country != null && country.isNotEmpty && !parts.contains(country)) {
+      //   parts.add(country);
+      // }
+ 
+      if (parts.isNotEmpty) {
+        address = parts.join(', ');
+      }
+      }
+       // Fallback to display_name if structured address fails
+    if (address.isEmpty && body.containsKey('display_name')) {
+      address = (body['display_name'] as String)
+          .split(',')
+          .take(10)
+          .map((s) => s.trim())
+          .join(', ');
+    }
+      if (address.isEmpty) return;
+      _geocodeCache[cacheKey]    = address;
+      _geocodeCachePos[cacheKey] = currentPos;
+      _fleet?.updateVehicleLiveAddress(vehicleId, address);
+      if (mounted) setState(() {});
+    } catch (_) {
+    } finally { _geocodeInFlight.remove(vehicleId); }
   }
 
-  // ── BUILD ─────────────────────────────────────────────────────────────────────
-  @override
-  Widget build(BuildContext context) {
-    return Consumer<FleetProvider>(
-      builder: (_, fleet, __) {
-        final vehicles = fleet.vehicles;
-        _seedStates(vehicles);
+ String _getDisplayAddress(VehicleModel v) {
+    final live = v.liveAddress;
+    // Skip stale short addresses — force re-geocode
+    final isStale = live != null && 
+        live.trim().isNotEmpty && 
+        live != 'Unknown location' &&
+        !live.contains(RegExp(r'\d{6}'));
+    if (!isStale && live != null && live.trim().isNotEmpty && live != 'Unknown location') return live;
+    final fls = v.formattedLocationStr;
+    if (fls != null && fls.trim().isNotEmpty && !_isCoordString(fls) && fls != 'Unknown location') return fls;
+    final loc = v.location;
+    if (loc != null && loc.trim().isNotEmpty && !_isCoordString(loc) && loc != 'Unknown location') return loc;
+    final lklAddr = v.lastKnownLocation?.address;
+    if (lklAddr != null && lklAddr.trim().isNotEmpty && !_isCoordString(lklAddr) && lklAddr != 'Unknown location') return lklAddr;
+    final s = _states[v.id];
+    if (s != null) {
+      return 'Fetching location… (${s.smoothPos.latitude.toStringAsFixed(5)}, ${s.smoothPos.longitude.toStringAsFixed(5)})';
+    }
+    return 'Fetching location…';
+  }
 
-        if (vehicles.isEmpty) return _buildConnecting();
+  static bool _isCoordString(String s) =>
+      RegExp(r'^-?\d+\.\d+\s*,\s*-?\d+\.\d+$').hasMatch(s.trim());
 
-        if (_activeId != null && !vehicles.any((v) => v.id == _activeId)) {
-          _activeId = vehicles.first.id;
+  // ── Geofence ──────────────────────────────────────────────────────────────
+  void _loadGeofences() {
+    _geofences = _fleet?.geofences ?? [];
+    if (mounted) setState(() {});
+  }
+
+  Set<Circle> get _geofenceCircles {
+    final circles = <Circle>{};
+    for (final f in _geofences) {
+      if (f.type == GeofenceType.circle || f.radius != null) {
+        circles.add(Circle(
+          circleId:    CircleId('geo_${f.id}'),
+          center:      LatLng(f.centerLat ?? 0, f.centerLng ?? 0),
+          radius:      f.radius ?? 200,
+          fillColor:   _geofenceColor.withOpacity(0.12),
+          strokeColor: _geofenceColor.withOpacity(0.55),
+          strokeWidth: 2,
+        ));
+      }
+    }
+    return circles;
+  }
+
+  Set<Polygon> get _geofencePolygons {
+    final polys = <Polygon>{};
+    for (final f in _geofences) {
+      if (f.type == GeofenceType.polygon && (f.polygonPoints?.isNotEmpty ?? false)) {
+        polys.add(Polygon(
+          polygonId:   PolygonId('geop_${f.id}'),
+          points:      f.polygonPoints!.map((p) => LatLng(p.latitude, p.longitude)).toList(),
+          fillColor:   _accentPurple.withOpacity(0.12),
+          strokeColor: _accentPurple.withOpacity(0.70),
+          strokeWidth: 2,
+        ));
+      }
+    }
+    return polys;
+  }
+
+  void _checkGeofences(String vehicleId, LatLng pos) {
+    for (final fence in _geofences) {
+      if (fence.vehicleId != vehicleId && fence.vehicleId != 'all') continue;
+      if (fence.status != GeofenceStatus.active) continue;
+      final inside    = fence.isVehicleInside(pos.latitude, pos.longitude);
+      final wasInside = _geofenceInside['${fence.id}_$vehicleId'] ?? false;
+      if (inside != wasInside) {
+        _geofenceInside['${fence.id}_$vehicleId'] = inside;
+        final event       = inside ? 'ENTERED' : 'EXITED';
+        final shouldAlert = fence.alertType == GeofenceAlertType.both ||
+            (inside  && fence.alertType == GeofenceAlertType.entry) ||
+            (!inside && fence.alertType == GeofenceAlertType.exit);
+        if (shouldAlert) {
+          _showGeofenceAlert(fence, event, vehicleId);
+          _fleet?.updateGeofenceStatus(fence.id, GeofenceStatus.triggered);
+          final idx = _geofences.indexWhere((f) => f.id == fence.id);
+          if (idx >= 0) {
+            _geofences[idx] = fence.copyWith(
+                status: GeofenceStatus.triggered, triggeredAt: DateTime.now());
+          }
         }
+      }
+    }
+  }
 
-        final active = vehicles.firstWhere(
-          (v) => v.id == _activeId, orElse: () => vehicles.first);
-        final activeState = _states[active.id];
-
-        final LatLng initTarget = () {
-          final s = activeState;
-          if (s != null &&
-              !_isInvalidCoord(s.position.latitude, s.position.longitude)) {
-            return s.position;
-          }
-          if (active.lat != null && active.lng != null &&
-              !_isInvalidCoord(active.lat!, active.lng!)) {
-            return LatLng(active.lat!, active.lng!);
-          }
-          return _worldCenter;
-        }();
-
-        final double initZoom =
-            (initTarget == _worldCenter) ? _worldZoom : 15.5;
-
-        return Scaffold(
-          backgroundColor: _bgDark,
-          body: Stack(children: [
-            Positioned.fill(
-              child: GoogleMap(
-                initialCameraPosition: CameraPosition(
-                  target: initTarget,
-                  zoom:   initZoom,
-                  tilt:   initTarget == _worldCenter ? 0 : 30,
-                ),
-                onMapCreated: (c) {
-                  _mapController = c;
-                  _applyPremiumDarkStyle(c);
-                  Future.delayed(const Duration(milliseconds: 300), () {
-                    if (mounted) _smartInitCamera();
-                  });
-                },
-                markers:                 _getMarkers(vehicles),
-                myLocationEnabled:       true,
-                myLocationButtonEnabled: false,
-                zoomControlsEnabled:     false,
-                mapToolbarEnabled:       false,
-                compassEnabled:          false,
-                trafficEnabled:          _trafficEnabled,
-                rotateGesturesEnabled:   true,
-                tiltGesturesEnabled:     true,
-                mapType: switch (_mapType) {
-                  1 => MapType.satellite,
-                  2 => MapType.hybrid,
-                  3 => MapType.terrain,
-                  _ => MapType.normal,
-                },
-              ),
-            ),
-
-            Positioned(
-              top: 0, left: 0, right: 0, height: 140,
-              child: IgnorePointer(
-                child: Container(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end:   Alignment.bottomCenter,
-                      colors: [
-                        _bgDark.withOpacity(0.92),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
-            _buildTopBar(fleet, vehicles),
-            _buildMapControls(),
-            _buildLiveStats(vehicles),
-            if (_sidebarVisible) _buildVehicleListOverlay(vehicles),
-            _buildBottomPanel(active, activeState),
-          ]),
-        );
-      },
+  void _showGeofenceAlert(GeofenceModel fence, String event, String vehicleId) {
+    final vName = _fleet?.vehicles.cast<VehicleModel?>()
+        .firstWhere((v) => v?.id == vehicleId, orElse: () => null)
+        ?.displayName ?? vehicleId;
+    _showSnack(
+      '🔔 Geofence "$event": $vName ${event == "ENTERED" ? "entered" : "exited"} "${fence.name}"',
+      duration: const Duration(seconds: 5),
+      color: event == 'ENTERED' ? _statusOrange : _statusRed,
     );
   }
 
-  // ── CONNECTING SCREEN ─────────────────────────────────────────────────────────
-  Widget _buildConnecting() => Scaffold(
-    backgroundColor: _bgDark,
-    body: Center(
-      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-        Container(
-          width: 72, height: 72,
-          decoration: BoxDecoration(
-            gradient: const RadialGradient(
-              colors: [_accentBlue, _accentPurple]),
-            borderRadius: BorderRadius.circular(24),
-            boxShadow: [BoxShadow(
-              color: _accentBlue.withOpacity(0.4), blurRadius: 30)],
-          ),
-          child: const Icon(Icons.satellite_alt_rounded,
-            color: Colors.white, size: 36),
-        ).animate().scale(duration: 600.ms, curve: Curves.elasticOut),
-        const SizedBox(height: 24),
-        Text('Connecting to Fleet…',
-          style: GoogleFonts.rajdhani(
-            color: Colors.white, fontSize: 20,
-            fontWeight: FontWeight.w700, letterSpacing: 1.2)),
-        const SizedBox(height: 8),
-        Text('Establishing real-time satellite link',
-          style: GoogleFonts.rajdhani(
-            color: Colors.white38, fontSize: 14)),
-        const SizedBox(height: 28),
-        const SizedBox(
-          width: 200,
-          child: LinearProgressIndicator(
-            color: _accentBlue, backgroundColor: Colors.white12)),
-      ]),
-    ),
+  // ── Seed states ───────────────────────────────────────────────────────────
+  void _seedStates(List<VehicleModel> vehicles) {
+    for (final v in vehicles) {
+      if (_states.containsKey(v.id)) continue;
+      _validators[v.id] ??= _CoordValidator();
+      _liveRecords[v.id] ??= [];
+      final rawLat = _parseDouble(v.lat);
+      final rawLng = _parseDouble(v.lng);
+      if (rawLat == null || rawLng == null) continue;
+
+      final corrected = _applyOffset(rawLat, rawLng);
+      final valid     = _validators[v.id]!.validate(corrected.latitude, corrected.longitude);
+      if (valid == null) continue;
+
+      _kalman[v.id] = _KalmanLatLng();
+      final smoothed = _kalman[v.id]!.update(valid, 20.0);
+
+      // FIX-15: seed the snap with Kalman position, snap async
+      _lastKalmanPos[v.id] = smoothed;
+      _snapAndUpdateState(v.id, smoothed, smoothed);
+
+      final gpsTime     = v.lastUpdate;
+      final devTime     = DateTime.now();
+      final ignOn       = v.ignitionOn ?? (v.speed > 1.0);
+      final spd         = v.speed;
+      final installDate = _installDateCache[v.id] ?? gpsTime;
+      final lastFixTime = _lastFixTimeCache[v.id] ?? gpsTime;
+
+      final todayKm    = _wanwayTodayKm[v.id] ?? 0.0;
+      final totalKm    = _wanwayTotalKm[v.id] ?? 0.0;
+      final engineSecs = _todayEngineSecsLocal[v.id] ?? _loadPersistedEngineSecs(v.id);
+      _todayEngineSecsLocal[v.id] = engineSecs;
+      _prevIgnState[v.id] = ignOn;
+      if (ignOn) _lastIgnOnTime[v.id] = DateTime.now();
+
+      if (todayKm > 0 && !_todayDistBaseline.containsKey(v.id)) {
+        _todayDistBaseline[v.id] = todayKm;
+        _todayDistGpsAccum[v.id] = 0.0;
+      }
+
+      VehicleStatus initStatus;
+      if (!v.isOnline)      initStatus = VehicleStatus.parked;
+      else if (spd > 1.0)   initStatus = VehicleStatus.moving;
+      else if (ignOn)       initStatus = VehicleStatus.idle;
+      else                  initStatus = VehicleStatus.parked;
+
+      _states[v.id] = _VState(
+        position:             valid,       smoothPos: smoothed,
+        heading:              v.heading,   speed:     spd,
+        status:               initStatus,  isOnline:  v.isOnline,
+        lastSeen:             gpsTime,
+        installDate:          installDate,
+        lastFixTime:          lastFixTime,
+        batteryVoltage:       v.batteryVoltage ?? 0.0,
+        ignitionOn:           ignOn,
+        todayDistanceKm:      todayKm,
+        totalDistanceKm:      totalKm,
+        todayEngineSeconds:   engineSecs,
+        todayDistFromBackend: _wanwayTodayKm.containsKey(v.id),
+      );
+      _trails[v.id] = [smoothed];
+      _liveRecords[v.id]!.add(_PositionRecord(
+        position: smoothed, speed: spd, heading: v.heading,
+        gpsTime: gpsTime, deviceTime: devTime,
+      ));
+      _updateLiveAddress(v.id, smoothed.latitude, smoothed.longitude);
+    }
+    _markersDirty = true; _markerSnap = null;
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // FIX-15: ASYNC SNAP + STATE UPDATE
+  // Fires the Roads API snap for a single GPS point and updates smoothPos
+  // in the vehicle state when the result arrives. This keeps the UI
+  // responsive — the marker shows the Kalman position immediately and then
+  // snaps to the road within ~200 ms (one network RTT).
+  // ─────────────────────────────────────────────────────────────────────────
+  void _snapAndUpdateState(String vehicleId, LatLng kalmanPos, LatLng fallback) {
+    _RoadSnapService.instance.snapPoint(
+      vehicleId: vehicleId,
+      raw:       kalmanPos,
+      fallback:  fallback,
+    ).then((snapped) {
+      if (!mounted) return;
+      final existing = _states[vehicleId];
+      if (existing == null) return;
+      // Only update if snapped position differs meaningfully from current
+      if (_RoadSnapService._distM(existing.smoothPos, snapped) < 1.0) return;
+      _states[vehicleId] = existing.copyWith(smoothPos: snapped);
+      _markerCache.remove(vehicleId);
+      _markersDirty = true; _markerSnap = null;
+      setState(() {});
+    });
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // FIX-16/17: ASYNC ROAD PATH + INTERPOLATOR UPDATE
+  // When a new GPS ping arrives, we ask the Roads API for an interpolated
+  // road path between the old position and the new snapped position.
+  // The road path is fed into _RoadInterpolator so the marker walks the
+  // road geometry over the next _kPollMs milliseconds.
+  // ─────────────────────────────────────────────────────────────────────────
+  void _buildRoadPathAndStartInterp({
+    required String vehicleId,
+    required LatLng fromPos,
+    required LatLng toKalmanPos,
+    required double fromHeading,
+    required double toHeading,
+  }) {
+    _RoadSnapService.instance.buildRoadPath(
+      vehicleId: vehicleId,
+      from:      fromPos,
+      to:        toKalmanPos,
+    ).then((roadPath) {
+      if (!mounted) return;
+      // Use snapped last point as the final smoothPos
+      final snappedTo = roadPath.last;
+
+      // Update smoothPos to road-snapped destination
+      final existing = _states[vehicleId];
+      if (existing != null) {
+        _states[vehicleId] = existing.copyWith(smoothPos: snappedTo);
+      }
+
+      final ex = _roadInterps[vehicleId];
+      if (ex != null) {
+        ex.retarget(newRoadPath: roadPath, newToHeading: toHeading);
+      } else {
+        _roadInterps[vehicleId] = _RoadInterpolator(
+          roadPath:     roadPath,
+          fromHeading:  fromHeading,
+          toHeading:    toHeading,
+          startMs:      DateTime.now().millisecondsSinceEpoch,
+          durationMs:   _kPollMs,
+        );
+      }
+
+      // FIX-16: rebuild polyline with road-snapped trail point
+      _updateTrail(vehicleId, snappedTo, existing?.speed ?? 0.0);
+      if (vehicleId == _activeId) {
+        _rebuildPolylines(vehicleId, existing?.isMoving ?? false);
+      }
+
+      _markerCache.remove(vehicleId);
+      _markersDirty = true; _markerSnap = null;
+      if (mounted) setState(() {});
+    });
+  }
+
+  // ── Movement handler ──────────────────────────────────────────────────────
+  void _onMovement(Map<String, dynamic> data) {
+    if (!mounted) return;
+
+    final id = _firstStr(data, const [
+      'id','vehicleId','vehicle_id','imei','IMEI','deviceId','device_id','unit_id'
+    ]);
+    if (id == null || id.isEmpty) return;
+
+    var rawLat = _firstDouble(data, const ['lat','latitude','Lat','LAT','LATITUDE','gpsLat','gps_lat','y','northing']);
+    var rawLng = _firstDouble(data, const ['lng','lon','longitude','Lng','LNG','LON','LONGITUDE','gpsLng','gps_lng','x','easting']);
+
+    if (rawLat == null || rawLng == null) {
+      for (final key in ['location', 'gps', 'position']) {
+        if (data[key] is Map) {
+          final sub = data[key] as Map<String, dynamic>;
+          rawLat ??= _firstDouble(sub, const ['lat','latitude','y']);
+          rawLng ??= _firstDouble(sub, const ['lng','lon','longitude','x']);
+        }
+      }
+    }
+    if (rawLat == null || rawLng == null) return;
+
+    final corrected = _applyOffset(rawLat, rawLng);
+    _validators[id] ??= _CoordValidator();
+    final validPos = _validators[id]!.validate(corrected.latitude, corrected.longitude);
+    if (validPos == null) return;
+
+    final speed      = _firstDouble(data, const ['speed','Speed','SPEED','spd','velocity']) ?? 0.0;
+    final serverHead = _firstDouble(data, const ['heading','direction','course','angle','bearing']) ?? 0.0;
+    final satellites = _firstInt(data, const ['satellites','sats','sat','satCount','gps_sats']) ?? 0;
+    final accuracy   = _firstDouble(data, const ['accuracy','gpsAccuracy','gps_accuracy','hdop','HDOP']) ?? 0.0;
+    final battery    = _firstDouble(data, const ['battery','voltage','bat','Voltage','volt','bat_v','external_voltage']) ?? 0.0;
+
+    // FIX-12: ignition
+    final (ignitionRaw, ignFound) = _parseIgnition(data);
+    final bool ignition;
+    if (ignFound) {
+      ignition = ignitionRaw;
+    } else {
+      final prev = _states[id];
+      ignition = speed > 1.0 ? true : (prev?.ignitionOn ?? false);
+    }
+    _onIgnitionChanged(id, ignition);
+
+    DateTime gpsFixTime = DateTime.now();
+    final tsRaw = _firstStr(data, const [
+      'gpsTime','gps_time','gps_timestamp','fix_time','fixTime',
+      'timestamp','time','deviceTime','device_time','dt','ts','datetime'
+    ]);
+    if (tsRaw != null) gpsFixTime = _parseTimestamp(tsRaw) ?? DateTime.now();
+    final lastFixTime = gpsFixTime;
+
+    final prev = _states[id];
+    _kalman[id] ??= _KalmanLatLng();
+    final smoothed     = _kalman[id]!.update(validPos, accuracy);
+    _headCalc[id] ??= _HeadingCalc();
+    final computedHead = _headCalc[id]!.update(validPos, serverHead);
+    final heading      = (speed > 1.0 && serverHead < 1.0) ? computedHead : serverHead;
+
+    // ── Distance accounting ──────────────────────────────────────────────
+    final serverOdometer = _firstDouble(data, const [
+      'mileage','MILEAGE','odometer','totalDistance','odometerKm',
+      'total_km','totalMileage','totalKm','totalMiles','odo','ODO','km_total',
+    ]);
+    final serverToday = _firstDouble(data, const [
+      'todayDistance','todayKm','today_km','today_dist','dailyDistance',
+      'daily_km','distance_today','mileage_today',
+    ]);
+    final serverTotal = serverOdometer;
+
+    double newDist = prev?.distanceKm ?? 0.0;
+    double gpsSessionDelta = 0.0;
+    if (prev != null && speed > 1.0) {
+      final deltaKm = _haversineKm(prev.smoothPos, smoothed);
+      final deltaM  = deltaKm * 1000.0;
+      if (deltaM >= _kMinTrailDistM && deltaM <= 500.0) {
+        newDist += deltaKm;
+        gpsSessionDelta = deltaKm;
+      }
+    }
+
+    double newToday;
+    if (serverToday != null && serverToday > 0) {
+      final existing = _wanwayTodayKm[id] ?? 0.0;
+      newToday = math.max(serverToday, existing);
+      _todayDistBaseline[id] = newToday;
+      _todayDistGpsAccum[id] = 0.0;
+      _wanwayTodayKm[id]     = newToday;
+    } else {
+      final baseline = _todayDistBaseline[id];
+      if (baseline != null && baseline > 0) {
+        _todayDistGpsAccum[id] = (_todayDistGpsAccum[id] ?? 0.0) + gpsSessionDelta;
+        newToday = baseline + (_todayDistGpsAccum[id] ?? 0.0);
+      } else {
+        newToday = (prev?.todayDistanceKm ?? 0.0) + gpsSessionDelta;
+      }
+    }
+
+    final newTotal = serverTotal != null && serverTotal > 0
+        ? serverTotal : (_wanwayTotalKm[id] ?? prev?.totalDistanceKm ?? 0.0);
+    final newMax   = speed > (prev?.maxSpeedKmh ?? 0.0) ? speed : prev?.maxSpeedKmh ?? 0.0;
+
+    int stops = prev?.stopCount ?? 0;
+    if ((prev?.isMoving ?? false) && speed <= 1) stops++;
+    Duration parkedFor = Duration.zero;
+    if (!ignition && prev != null) {
+      parkedFor = prev.parkedFor + const Duration(seconds: _kPollMs ~/ 1000);
+    }
+
+    VehicleStatus st;
+    final stStr = _firstStr(data, const ['status','Status','vehicleStatus'])?.toLowerCase() ?? '';
+    if      (stStr == 'static' || stStr == 'parked' || stStr == 'stopped') st = VehicleStatus.parked;
+    else if (stStr == 'moving' || stStr == 'online')                        st = VehicleStatus.moving;
+    else if (stStr == 'idle')                                               st = VehicleStatus.idle;
+    else if (stStr.isNotEmpty) {
+      st = VehicleStatus.values.firstWhere(
+          (e) => e.name.toLowerCase() == stStr, orElse: () => _deriveStatus(speed, ignition));
+    } else {
+      st = _deriveStatus(speed, ignition);
+    }
+
+    final existingInstallDate = _installDateCache[id] ?? prev?.installDate;
+    _lastFixTimeCache[id] = lastFixTime;
+    final currentEngineSecs = _todayEngineSecsLocal[id] ?? _loadPersistedEngineSecs(id);
+
+    // Use current road-interp position as smoothPos (will be updated async)
+    final roadPos = _roadInterps[id]?.currentPos ?? prev?.smoothPos ?? smoothed;
+
+    final newState = (prev ?? _VState(
+      position: validPos, smoothPos: roadPos, heading: heading,
+      speed: speed, status: st, isOnline: true, lastSeen: gpsFixTime,
+    )).copyWith(
+      position:             validPos,
+      smoothPos:            roadPos,     // will be overwritten by async snap
+      heading:              heading,
+      speed:                speed,
+      status:               st,
+      isOnline:             true,
+      lastSeen:             gpsFixTime,
+      installDate:          existingInstallDate,
+      lastFixTime:          lastFixTime,
+      distanceKm:           newDist,
+      todayDistanceKm:      newToday,
+      totalDistanceKm:      newTotal,
+      todayDistFromBackend: (_todayDistBaseline[id] ?? 0) > 0,
+      gpsSatellites:        satellites,
+      gpsAccuracy:          accuracy,
+      maxSpeedKmh:          newMax,
+      stopCount:            stops,
+      batteryVoltage:       battery > 0 ? battery : prev?.batteryVoltage ?? 0.0,
+      ignitionOn:           ignition,
+      ignitionRawReceived:  ignFound,
+      parkedFor:            parkedFor,
+      todayEngineSeconds:   currentEngineSecs,
+    );
+    _states[id] = newState;
+
+    if (serverTotal != null && serverTotal > 0) _wanwayTotalKm[id] = serverTotal;
+
+    _liveRecords[id] ??= [];
+    _liveRecords[id]!.add(_PositionRecord(
+      position: smoothed, speed: speed, heading: heading,
+      gpsTime: gpsFixTime, deviceTime: lastFixTime,
+    ));
+    if (_liveRecords[id]!.length > 10000) {
+      _liveRecords[id]!.removeRange(0, _liveRecords[id]!.length - 10000);
+    }
+
+    // ── FIX-15/16/17: Road snap + road-path interpolation ─────────────────
+    // Only fire road-path fetch when vehicle is actually moving
+    final prevKalman = _lastKalmanPos[id];
+    _lastKalmanPos[id] = smoothed;
+
+    if (st == VehicleStatus.moving && prevKalman != null &&
+        _RoadSnapService._distM(prevKalman, smoothed) >= _kRoadsSnapMinDistM) {
+      // Build road path from old snapped pos → new Kalman pos
+      // The road-path call internally snaps both endpoints.
+      _buildRoadPathAndStartInterp(
+        vehicleId:   id,
+        fromPos:     prev?.smoothPos ?? roadPos,
+        toKalmanPos: smoothed,
+        fromHeading: prev?.heading ?? heading,
+        toHeading:   heading,
+      );
+    } else if (st != VehicleStatus.moving) {
+      // Not moving — snap marker to road but don't animate
+      _snapAndUpdateState(id, smoothed, roadPos);
+      // Remove interpolator so marker stays still on road
+      _roadInterps.remove(id);
+    }
+    // ──────────────────────────────────────────────────────────────────────
+
+    if (id == _activeId) {
+      if (accuracy > 0 && accuracy < 100) _updateAccuracyCircle(id, smoothed, accuracy);
+      if (_followCam) _smoothFollowCamera(roadPos, heading);
+    }
+
+    if (_markerCache.containsKey(id)) {
+      _markerCache[id] = _markerCache[id]!.copyWith(positionParam: roadPos);
+    }
+    _markersDirty = true;
+
+    _fleet?.updateVehicleAnalytics(
+      vehicleId: id, speed: speed, distanceKm: newDist,
+      todayKm: newToday, totalKm: newTotal,
+      satellites: satellites, accuracy: accuracy,
+    );
+
+    _tryRecordGPSFix(
+      id: id, validPos: validPos, speed: speed, heading: heading,
+      accuracy: accuracy, satellites: satellites, battery: battery,
+      ignition: ignition, gpsFixTime: gpsFixTime, lastFixTime: lastFixTime,
+      serverOdometer: serverOdometer, newToday: newToday,
+    );
+
+    _checkGeofences(id, smoothed);
+    _updateLiveAddress(id, smoothed.latitude, smoothed.longitude);
+    if (mounted) setState(() {});
+  }
+
+  void _tryRecordGPSFix({
+    required String id, required LatLng validPos,
+    required double speed, required double heading,
+    required double accuracy, required int satellites,
+    required double battery, required bool ignition,
+    required DateTime gpsFixTime, required DateTime lastFixTime,
+    required double? serverOdometer, required double newToday,
+  }) {
+    try {
+      final vehicleForAddress = _fleet?.vehicles.cast<VehicleModel?>()
+          .firstWhere((v) => v?.id == id, orElse: () => null);
+      if (vehicleForAddress == null) return;
+      (_persistentSync as dynamic).recordGPSFixWithOdometer(
+        vehicleId: id, latitude: validPos.latitude, longitude: validPos.longitude,
+        speed: speed, heading: heading, accuracy: accuracy, satellites: satellites,
+        batteryVoltage: battery, ignitionOn: ignition, gpsTime: gpsFixTime,
+        deviceTime: lastFixTime, address: _getDisplayAddress(vehicleForAddress),
+        serverOdometerKm: serverOdometer, todayDistance: newToday, source: 'wanway',
+      );
+    } catch (_) {}
+  }
+
+  VehicleStatus _deriveStatus(double speed, bool ignitionOn) {
+    if (speed > 1.0) return VehicleStatus.moving;
+    if (ignitionOn)  return VehicleStatus.idle;
+    return VehicleStatus.parked;
+  }
+
+  // ── Field helpers ─────────────────────────────────────────────────────────
+  static double? _firstDouble(Map<String, dynamic> data, List<String> keys) {
+    for (final k in keys) {
+      final v = data[k]; if (v == null) continue;
+      if (v is num) return v.toDouble();
+      final p = double.tryParse(v.toString().trim());
+      if (p != null) return p;
+    }
+    return null;
+  }
+
+  static int? _firstInt(Map<String, dynamic> data, List<String> keys) {
+    for (final k in keys) {
+      final v = data[k]; if (v == null) continue;
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v.toString().trim());
+    }
+    return null;
+  }
+
+  static String? _firstStr(Map<String, dynamic> data, List<String> keys) {
+    for (final k in keys) {
+      final v = data[k];
+      if (v != null && v.toString().isNotEmpty) return v.toString();
+    }
+    return null;
+  }
+
+  static double? _parseDouble(dynamic v) {
+    if (v == null) return null;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString().trim());
+  }
+
+  // ── Trail ─────────────────────────────────────────────────────────────────
+  // FIX-16: trail is built from road-snapped points passed in from
+  // _buildRoadPathAndStartInterp. No more raw Kalman points in the polyline.
+  void _updateTrail(String id, LatLng snappedPos, double speed) {
+    final trail = _trails[id] ??= [];
+    if (trail.isNotEmpty &&
+        _RoadSnapService._distM(trail.last, snappedPos) < _kMinTrailDistM) return;
+    trail.add(snappedPos);
+    if (trail.length > _kMaxTrailPts) trail.removeRange(0, trail.length - _kMaxTrailPts);
+    if (trail.length == 1 && _startPinIcon != null) _startPins[id] = _makeStartPin(id, trail.first);
+  }
+
+  Marker _makeStartPin(String id, LatLng pos) => Marker(
+    markerId:    MarkerId('start_$id'), position: pos,
+    icon:        _startPinIcon!, anchor: const Offset(0.5, 0.5),
+    flat:        true, zIndex: 2.0,
+    infoWindow:  const InfoWindow(title: 'Journey Start'),
   );
 
-  // ── TOP BAR ───────────────────────────────────────────────────────────────────
+  void _rebuildPolylines(String id, bool isMoving) {
+    final trail = _trails[id];
+    if (trail == null || trail.length < 2) return;
+    _polylines = {
+      Polyline(
+        polylineId: const PolylineId('trail_glow'), points: trail,
+        color: _routeColor.withOpacity(0.18), width: 10,
+        startCap: Cap.roundCap, endCap: Cap.roundCap, jointType: JointType.round),
+      Polyline(
+        polylineId: const PolylineId('trail_main'), points: trail,
+        color: _routeColor.withOpacity(isMoving ? 0.85 : 0.45), width: 4,
+        startCap: Cap.roundCap, endCap: Cap.roundCap, jointType: JointType.round,
+        patterns: isMoving ? [] : [PatternItem.dash(12), PatternItem.gap(6)]),
+    };
+  }
+
+  // ── Camera ────────────────────────────────────────────────────────────────
+  void _smoothFollowCamera(LatLng target, double bearing) {
+    _camTimer?.cancel();
+    _camTimer = Timer(const Duration(milliseconds: 300), () {
+      if (!mounted || !_followCam) return;
+      _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+          CameraPosition(target: target, zoom: 17.0, tilt: 55.0, bearing: bearing)));
+    });
+  }
+
+  Future<void> _initCamera() async {
+    if (!mounted || !_mapReady) return;
+    final s = _activeId != null ? _states[_activeId!] : null;
+    if (s != null) {
+      _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+          CameraPosition(target: s.smoothPos, zoom: 16.5, tilt: 55, bearing: s.heading)));
+      return;
+    }
+    _centerAll(_fleet?.vehicles ?? []);
+  }
+
+  void _updateAccuracyCircle(String id, LatLng pos, double accuracyM) {
+    _accCircles = {
+      ..._accCircles.where((c) => c.circleId.value != 'acc_$id'),
+      Circle(
+        circleId:    CircleId('acc_$id'),
+        center:      pos,
+        radius:      accuracyM,
+        fillColor:   _accentBlue.withOpacity(0.07),
+        strokeColor: _accentBlue.withOpacity(0.25),
+        strokeWidth: 1),
+    };
+  }
+
+  Set<Circle> get _allCircles => {..._glowCircles, ..._accCircles, ..._geofenceCircles};
+
+  // ── Markers ───────────────────────────────────────────────────────────────
+  String _statusKey(_VState? s) {
+    if (s == null || !s.isOnline) return 'offline';
+    if (s.isMoving) return 'moving';
+    if (s.isIdle)   return 'idle';
+    return 'offline';
+  }
+
+  String _statusLabel(_VState? s) {
+    if (s == null)   return 'IDLE';
+    if (!s.isOnline) return 'OFFLINE';
+    if (s.isMoving)  return 'MOVING';
+    if (s.isIdle)    return 'IDLE';
+    return s.isOnline ? 'STATIC' : 'PARKED';
+  }
+
+  Set<Marker> _getMarkers(List<VehicleModel> vehicles) {
+    if (!_markersDirty && _markerSnap != null) return _markerSnap!;
+    for (final v in vehicles) {
+      final s      = _states[v.id];
+      final interp = _roadInterps[v.id];
+      final isAct  = v.id == _activeId;
+      // FIX-15: prefer road-interp position, fall back to snapped smoothPos
+      LatLng? pos = interp?.currentPos ?? s?.smoothPos;
+      if (pos == null) {
+        final rawLat = _parseDouble(v.lat);
+        final rawLng = _parseDouble(v.lng);
+        if (rawLat != null && rawLng != null) {
+          final corrected = _applyOffset(rawLat, rawLng);
+          _validators[v.id] ??= _CoordValidator();
+          pos = _validators[v.id]!.validate(corrected.latitude, corrected.longitude);
+        }
+      }
+      if (pos == null) continue;
+      // FIX-17: heading from road interpolator gives road-aligned direction
+      final heading = interp?.currentHeading ?? s?.heading ?? v.heading;
+      final status  = _statusKey(s);
+      final icon    = _iconFor(v.vehicleTypeKey, isAct, status, heading);
+      _markerCache[v.id] = Marker(
+        markerId:   MarkerId(v.id), position: pos, rotation: 0,
+        icon:       icon, anchor: const Offset(0.5, 0.5), flat: true,
+        zIndex:     isAct ? 3.0 : 1.0,
+        onTap:      () => _selectVehicle(v),
+        infoWindow: InfoWindow(
+          title:   v.displayName,
+          snippet: '${(s?.speed ?? v.speed).toStringAsFixed(0)} km/h · ${_statusLabel(s)}',
+        ),
+      );
+    }
+    _markersDirty = false;
+    _markerSnap   = {..._markerCache.values, ..._startPins.values};
+    return _markerSnap!;
+  }
+
+  void _applyCurrentStyle() {
+    if (_mapCtrl == null) return;
+    _mapCtrl!.setMapStyle(_kMapStyles[_mapStyleIdx].jsonStyle);
+  }
+
+  // ── Navigation ────────────────────────────────────────────────────────────
+  void _navigateToDashboard() {
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const DashboardScreen()),
+      (route) => false,
+    );
+  }
+
+  void _openPlaybackScreen(VehicleModel v) {
+    Navigator.push(context, MaterialPageRoute(
+      builder: (_) => PlaybackScreen(
+        vehicleId:        v.id,
+        vehicleName:      v.displayName,
+        vehicleType:      v.vehicleTypeKey,
+        liveRecords:      List<_PositionRecord>.from(_liveRecords[v.id] ?? []),
+        fetchTripHistory: (id, date) => _fleet!.fetchTripHistory(id, date),
+        darkMode:         _isDark,
+      ),
+    ));
+  }
+
+  // ── Theme helpers ─────────────────────────────────────────────────────────
+  bool get _isDark {
+    try { return context.read<AppSettingsProvider>().darkMode; } catch (_) { return true; }
+  }
+
+  Color get _bg          => _isDark ? _bgDark      : _bgLight;
+  Color get _card        => _isDark ? _cardDark    : _cardLight;
+  Color get _cardM       => _isDark ? _cardMid     : _cardMidLight;
+  Color get _textPrimary => _isDark ? Colors.white                   : _textDark;
+  Color get _textSub     => _isDark ? const Color(0xffe8f0ff)        : Colors.black87;
+  Color get _textMuted   => _isDark ? const Color(0xffc0d4ff)        : Colors.black54;
+  Color get _border      => _isDark ? Colors.white.withOpacity(0.18) : Colors.black.withOpacity(0.12);
+  Color get _topBarBg    => _isDark ? Colors.white.withOpacity(0.09) : Colors.white.withOpacity(0.95);
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // BUILD
+  // ═══════════════════════════════════════════════════════════════════════════
+  @override
+  Widget build(BuildContext context) {
+    return Consumer<FleetProvider>(builder: (_, fleet, __) {
+      final vehicles = fleet.vehicles;
+      _seedStates(vehicles);
+      if (fleet.geofences != _geofences) _geofences = fleet.geofences;
+      if (vehicles.isEmpty) return _buildConnecting();
+
+      if (_activeId == null || !vehicles.any((v) => v.id == _activeId)) {
+        _activeId = vehicles.first.id;
+      }
+      final active  = vehicles.firstWhere((v) => v.id == _activeId, orElse: () => vehicles.first);
+      final activeS = _states[active.id];
+
+      LatLng initPos; double initZoom, initTilt;
+      if (activeS != null) {
+        initPos = activeS.smoothPos; initZoom = 16.5; initTilt = 55;
+      } else {
+        final rawLat = _parseDouble(active.lat);
+        final rawLng = _parseDouble(active.lng);
+        if (rawLat != null && rawLng != null) {
+          final corrected = _applyOffset(rawLat, rawLng);
+          _validators[active.id] ??= _CoordValidator();
+          final valid = _validators[active.id]!.validate(corrected.latitude, corrected.longitude);
+          initPos  = valid ?? _kFallbackCenter;
+          initZoom = valid != null ? 15.0 : _kFallbackZoom;
+          initTilt = valid != null ? 30.0 : 0;
+        } else {
+          initPos = _kFallbackCenter; initZoom = _kFallbackZoom; initTilt = 0;
+        }
+      }
+
+      return WillPopScope(
+        onWillPop: () async { _navigateToDashboard(); return false; },
+        child: Scaffold(
+          backgroundColor: _bg,
+          body: Stack(children: [
+            Positioned.fill(child: GoogleMap(
+              initialCameraPosition: CameraPosition(
+                  target: initPos, zoom: initZoom, tilt: initTilt,
+                  bearing: activeS?.heading ?? 0),
+              onMapCreated: (c) {
+                _mapCtrl  = c;
+                _mapReady = true;
+                Future.delayed(const Duration(milliseconds: 300), () {
+                  if (mounted) _applyCurrentStyle();
+                  Future.delayed(const Duration(milliseconds: 400), () {
+                    if (mounted) _initCamera();
+                  });
+                });
+              },
+              markers:                 _getMarkers(vehicles),
+              polylines:               _polylines,
+              polygons:                _geofencePolygons,
+              circles:                 _allCircles,
+              myLocationEnabled:       true,
+              myLocationButtonEnabled: false,
+              zoomControlsEnabled:     false,
+              mapToolbarEnabled:       false,
+              compassEnabled:          true,
+              trafficEnabled:          _trafficEnabled,
+              rotateGesturesEnabled:   true,
+              tiltGesturesEnabled:     true,
+              mapType:                 _kMapStyles[_mapStyleIdx].mapType,
+              onCameraMoveStarted:     () { if (_followCam) setState(() => _followCam = false); },
+            )),
+            Positioned(top: 0, left: 0, right: 0, height: 160,
+              child: IgnorePointer(child: Container(decoration: BoxDecoration(
+                gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter,
+                  colors: [_bg.withOpacity(0.92), Colors.transparent]))))),
+            _buildTopBar(fleet, vehicles),
+            _buildMapControls(),
+            _buildSpeedHud(activeS),
+            _buildFollowBtn(active),
+            if (_showStylePicker) _buildStylePicker(),
+            _buildFleetStats(vehicles),
+            if (_sidebarOpen) _buildVehicleList(vehicles),
+            _buildBottomPanel(active, activeS),
+          ]),
+        ),
+      );
+    });
+  }
+
+  // ── Top bar ───────────────────────────────────────────────────────────────
   Widget _buildTopBar(FleetProvider fleet, List<VehicleModel> vehicles) {
     final movingCount = _states.values.where((s) => s.isMoving).length;
-
     return Positioned(
       top: 0, left: 0, right: 0,
       child: SafeArea(
@@ -802,125 +2413,75 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
         child: Padding(
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
           child: Row(children: [
-            _glassBtn(Icons.arrow_back_ios_new_rounded,
-              () => Navigator.pop(context)),
+            _glassBtn(Icons.arrow_back_ios_new_rounded, _navigateToDashboard),
             const SizedBox(width: 8),
-
-            Expanded(
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.06),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: Colors.white12),
-                ),
-                child: Row(children: [
-                  ShaderMask(
-                    shaderCallback: (r) => const LinearGradient(
-                      colors: [_accentBlue, _accentPurple],
-                    ).createShader(r),
-                    child: const Icon(Icons.satellite_alt_rounded,
-                      color: Colors.white, size: 16),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text('NVIQ Live Tracking',
-                          style: GoogleFonts.rajdhani(
-                            color: Colors.white, fontSize: 14,
-                            fontWeight: FontWeight.w700, letterSpacing: 0.6),
-                          overflow: TextOverflow.ellipsis, maxLines: 1),
-                        Row(children: [
-                          AnimatedBuilder(
-                            animation: _pulseCtrl,
-                            builder: (_, __) => Container(
-                              width: 5, height: 5,
-                              decoration: BoxDecoration(
-                                color: _statusGreen.withOpacity(
-                                  0.5 + 0.5 * _pulseCtrl.value),
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Flexible(
-                            child: Text(
-                              '$movingCount moving · ${fleet.totalVehicles} total',
-                              style: GoogleFonts.rajdhani(
-                                color: _statusGreen, fontSize: 10,
-                                letterSpacing: 0.3),
-                              overflow: TextOverflow.ellipsis, maxLines: 1),
-                          ),
-                        ]),
-                      ],
-                    ),
-                  ),
-                ]),
-              ),
-            ),
+            Expanded(child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(color: _topBarBg, borderRadius: BorderRadius.circular(16), border: Border.all(color: _border)),
+              child: Row(children: [
+                ShaderMask(
+                  shaderCallback: (r) => const LinearGradient(colors: [_accentBlue, _accentPurple]).createShader(r),
+                  child: const Icon(Icons.satellite_alt_rounded, color: Colors.white, size: 16)),
+                const SizedBox(width: 8),
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                  Text('NVIQ Live Tracking',
+                      style: GoogleFonts.rajdhani(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w700, letterSpacing: 0.5),
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Row(children: [
+                    AnimatedBuilder(animation: _pulseCtrl, builder: (_, __) => Container(
+                      width: 5, height: 5,
+                      decoration: BoxDecoration(
+                        color: _statusGreen.withOpacity(0.5 + 0.5 * _pulseCtrl.value),
+                        shape: BoxShape.circle))),
+                    const SizedBox(width: 4),
+                    Flexible(child: Text('$movingCount moving · ${vehicles.length} total',
+                        style: GoogleFonts.rajdhani(color: _statusGreen, fontSize: 10, fontWeight: FontWeight.w700),
+                        maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  ]),
+                ])),
+              ]),
+            )),
             const SizedBox(width: 6),
-
             GestureDetector(
-              onTap: () =>
-                setState(() => _sidebarVisible = !_sidebarVisible),
+              onTap: () => setState(() => _sidebarOpen = !_sidebarOpen),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 200),
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: _sidebarVisible
-                    ? _accentBlue.withOpacity(0.25)
-                    : Colors.white.withOpacity(0.07),
+                  color: _sidebarOpen ? _accentBlue.withOpacity(0.25) : _topBarBg,
                   borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: _sidebarVisible
-                      ? _accentBlue.withOpacity(0.5)
-                      : Colors.white12),
-                ),
+                  border: Border.all(color: _sidebarOpen ? _accentBlue.withOpacity(0.60) : _border)),
                 child: Icon(Icons.directions_car_rounded,
-                  color: _sidebarVisible ? _accentBlue : Colors.white,
-                  size: 18),
-              ),
-            ),
+                    color: _sidebarOpen ? _accentBlue : _textPrimary, size: 18))),
             const SizedBox(width: 6),
-
-            _glassBtn(Icons.center_focus_strong_rounded,
-              () => _centerAll(vehicles)),
+            _glassBtn(Icons.center_focus_strong_rounded, () {
+              setState(() { _followCam = false; _sidebarOpen = false; });
+              _centerAll(vehicles);
+            }),
             const SizedBox(width: 6),
-
             _glassBtn(Icons.my_location_rounded, () async {
               try {
-                final pos = await LocationService().getCurrentPosition();
-                _mapController?.animateCamera(
-                  CameraUpdate.newCameraPosition(CameraPosition(
-                    target: LatLng(pos.lat, pos.lng), zoom: 15)));
+                final p = await LocationService().getCurrentPosition();
+                if (!mounted) return;
+                _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+                    CameraPosition(target: LatLng(p.lat, p.lng), zoom: 17.0, tilt: 30.0)));
               } catch (_) {}
             }),
             const SizedBox(width: 6),
-
             Stack(clipBehavior: Clip.none, children: [
-              _glassBtn(Icons.notifications_active_rounded, () =>
-                Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const AlertsScreen()))),
-              if (fleet.unreadAlertCount > 0)
-                Positioned(
-                  right: -4, top: -4,
+              _glassBtn(Icons.notifications_active_rounded,
+                  () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AlertsScreen()))),
+              Builder(builder: (_) {
+                final count = fleet.unreadAlertCount;
+                if (count <= 0) return const SizedBox.shrink();
+                return Positioned(right: -3, top: -3,
                   child: Container(
                     padding: const EdgeInsets.all(4),
                     decoration: const BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [_statusRed, Color(0xffff7043)]),
-                      shape: BoxShape.circle,
-                    ),
-                    child: Text('${fleet.unreadAlertCount}',
-                      style: const TextStyle(
-                        color: Colors.white, fontSize: 9,
-                        fontWeight: FontWeight.bold)),
-                  ),
-                ),
+                        gradient: LinearGradient(colors: [_statusRed, Color(0xffff7043)]),
+                        shape: BoxShape.circle),
+                    child: Text('$count', style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.bold))));
+              }),
             ]),
           ]),
         ),
@@ -928,54 +2489,58 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
     ).animate().fadeIn(duration: 400.ms).slideY(begin: -0.2, end: 0);
   }
 
-  // ── MAP CONTROLS ──────────────────────────────────────────────────────────────
-  Widget _buildMapControls() {
-    final mapIcons = [
-      (Icons.map_rounded,       'Normal'),
-      (Icons.satellite_rounded, 'Satellite'),
-      (Icons.layers_rounded,    'Hybrid'),
-      (Icons.terrain_rounded,   'Terrain'),
-    ];
+  Widget _glassBtn(IconData icon, VoidCallback onTap) => GestureDetector(
+    onTap: onTap,
+    child: Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: _topBarBg, borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: _border),
+        boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.25), blurRadius: 8)]),
+      child: Icon(icon, color: _textPrimary, size: 18)),
+  );
 
+  // ── Map controls ──────────────────────────────────────────────────────────
+  Widget _buildMapControls() {
     return Positioned(
-      left: 12, top: 120,
+      left: 12, top: 115,
       child: Column(children: [
-        Container(
-          padding: const EdgeInsets.all(5),
-          decoration: BoxDecoration(
-            color: _cardMid.withOpacity(0.92),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: Colors.white10),
-          ),
-          child: Column(
-            children: List.generate(mapIcons.length, (i) {
-              final selected = i == _mapType;
-              return GestureDetector(
-                onTap: () => setState(() {
-                  _mapType = i;
-                  _markerCache.clear();
-                  _markersDirty   = true;
-                  _markerSnapshot = null;
-                }),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  margin:  const EdgeInsets.symmetric(vertical: 2),
-                  padding: const EdgeInsets.all(7),
-                  decoration: BoxDecoration(
-                    gradient: selected
-                      ? const LinearGradient(
-                          colors: [_accentBlue, _accentPurple])
-                      : null,
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Icon(mapIcons[i].$1,
-                    color: selected ? Colors.white : Colors.white38,
-                    size: 16),
-                ),
-              );
-            }),
-          ),
-        ),
+        GestureDetector(
+          onTap: () => setState(() { _showStylePicker = !_showStylePicker; if (_sidebarOpen) _sidebarOpen = false; }),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            padding: const EdgeInsets.all(9),
+            decoration: BoxDecoration(
+              gradient: _showStylePicker ? const LinearGradient(colors: [_accentBlue, _accentPurple]) : null,
+              color: _showStylePicker ? null : _card.withOpacity(0.97),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: _showStylePicker ? Colors.transparent : _border),
+              boxShadow: _showStylePicker ? [BoxShadow(color: _accentBlue.withOpacity(0.4), blurRadius: 12)] : null),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(_kMapStyles[_mapStyleIdx].icon,
+                  color: _showStylePicker ? Colors.white : _kMapStyles[_mapStyleIdx].accent, size: 17),
+              const SizedBox(height: 3),
+              Text('MAP', style: TextStyle(
+                  color: _showStylePicker ? Colors.white : _textSub,
+                  fontSize: 8, fontWeight: FontWeight.w800, letterSpacing: 0.5)),
+            ]))),
+        const SizedBox(height: 8),
+        GestureDetector(
+          onTap: () {
+            final s = _activeId != null ? _states[_activeId!] : null;
+            if (s != null) {
+              _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+                  CameraPosition(target: s.smoothPos, zoom: 17, tilt: 0, bearing: 0)));
+            }
+          },
+          child: Container(
+            padding: const EdgeInsets.all(9),
+            decoration: BoxDecoration(color: _card.withOpacity(0.97), borderRadius: BorderRadius.circular(12), border: Border.all(color: _border)),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.view_in_ar_rounded, color: Colors.white, size: 16),
+              const SizedBox(height: 3),
+              Text('TOP', style: TextStyle(color: Colors.white, fontSize: 8, fontWeight: FontWeight.w800, letterSpacing: 0.5)),
+            ]))),
         const SizedBox(height: 8),
         GestureDetector(
           onTap: () => setState(() => _trafficEnabled = !_trafficEnabled),
@@ -983,46 +2548,225 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
             duration: const Duration(milliseconds: 200),
             padding: const EdgeInsets.all(9),
             decoration: BoxDecoration(
-              color: _trafficEnabled
-                ? _statusGreen.withOpacity(0.15)
-                : _cardMid.withOpacity(0.92),
+              color: _trafficEnabled ? _statusGreen.withOpacity(0.20) : _card.withOpacity(0.97),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: _trafficEnabled
-                  ? _statusGreen.withOpacity(0.5)
-                  : Colors.white10),
-            ),
-            child: Icon(Icons.traffic_rounded,
-              color: _trafficEnabled ? _statusGreen : Colors.white30,
-              size: 16),
-          ),
-        ),
+              border: Border.all(color: _trafficEnabled ? _statusGreen.withOpacity(0.65) : _border)),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.traffic_rounded, color: _trafficEnabled ? _statusGreen : Colors.white, size: 16),
+              const SizedBox(height: 3),
+              Text('TRF', style: TextStyle(
+                  color: _trafficEnabled ? _statusGreen : Colors.white,
+                  fontSize: 8, fontWeight: FontWeight.w800, letterSpacing: 0.5)),
+            ]))),
       ]),
-    ).animate().slideX(
-      begin: -1, end: 0,
-      duration: 500.ms, curve: Curves.easeOutCubic);
+    ).animate().slideX(begin: -1, end: 0, duration: 500.ms, curve: Curves.easeOutCubic);
   }
 
-  Widget _glassBtn(IconData icon, VoidCallback onTap) => GestureDetector(
-    onTap: onTap,
-    child: Container(
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.07),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white12),
-        boxShadow: [BoxShadow(
-          color: Colors.black.withOpacity(0.2), blurRadius: 10)],
-      ),
-      child: Icon(icon, color: Colors.white, size: 18),
-    ),
-  );
-
-  // ── VEHICLE LIST OVERLAY ──────────────────────────────────────────────────────
-  Widget _buildVehicleListOverlay(List<VehicleModel> vehicles) {
+  // ── Style picker ──────────────────────────────────────────────────────────
+  Widget _buildStylePicker() {
     return Positioned.fill(
       child: GestureDetector(
-        onTap: () => setState(() => _sidebarVisible = false),
+        onTap: () => setState(() => _showStylePicker = false),
+        child: Container(
+          color: Colors.black.withOpacity(0.55),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: GestureDetector(
+              onTap: () {},
+              child: SafeArea(child: Container(
+                margin:  const EdgeInsets.only(top: 112, left: 56),
+                width:   220,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: _card, borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: _border),
+                  boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.5), blurRadius: 30)]),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 4, 6, 10),
+                    child: Row(children: [
+                      const Icon(Icons.palette_rounded, color: _accentBlue, size: 14),
+                      const SizedBox(width: 6),
+                      Text('MAP STYLE', style: GoogleFonts.rajdhani(
+                          color: _textPrimary, fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.5)),
+                    ])),
+                  ...List.generate(_kMapStyles.length, (i) {
+                    final style = _kMapStyles[i];
+                    final isSel = i == _mapStyleIdx;
+                    return GestureDetector(
+                      onTap: () {
+                        setState(() { _mapStyleIdx = i; _showStylePicker = false; _markerCache.clear(); _markersDirty = true; _markerSnap = null; });
+                        _applyCurrentStyle();
+                      },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        margin:  const EdgeInsets.symmetric(vertical: 2),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: isSel ? style.accent.withOpacity(0.22) : Colors.transparent,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: isSel ? style.accent.withOpacity(0.65) : Colors.transparent)),
+                        child: Row(children: [
+                          Container(
+                            padding: const EdgeInsets.all(6),
+                            decoration: BoxDecoration(color: style.accent.withOpacity(0.22), borderRadius: BorderRadius.circular(8)),
+                            child: Icon(style.icon, color: style.accent, size: 14)),
+                          const SizedBox(width: 10),
+                          Expanded(child: Text(style.label, style: TextStyle(
+                              color: isSel ? style.accent : _textSub,
+                              fontSize: 12, fontWeight: FontWeight.w700))),
+                          if (isSel) Icon(Icons.check_circle_rounded, color: style.accent, size: 14),
+                        ])));
+                  }),
+                  const SizedBox(height: 4),
+                  Container(height: 1, color: _border),
+                  const SizedBox(height: 6),
+                  GestureDetector(
+                    onTap: () => setState(() => _trafficEnabled = !_trafficEnabled),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                      decoration: BoxDecoration(
+                        color: _trafficEnabled ? _statusGreen.withOpacity(0.20) : Colors.transparent,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: _trafficEnabled ? _statusGreen.withOpacity(0.65) : Colors.transparent)),
+                      child: Row(children: [
+                        Container(
+                          padding: const EdgeInsets.all(6),
+                          decoration: BoxDecoration(color: _statusGreen.withOpacity(0.22), borderRadius: BorderRadius.circular(8)),
+                          child: Icon(Icons.traffic_rounded, color: _trafficEnabled ? _statusGreen : Colors.white, size: 14)),
+                        const SizedBox(width: 10),
+                        Expanded(child: Text('Traffic Layer', style: TextStyle(
+                            color: _trafficEnabled ? _statusGreen : _textSub,
+                            fontSize: 12, fontWeight: FontWeight.w700))),
+                        if (_trafficEnabled) const Icon(Icons.check_circle_rounded, color: _statusGreen, size: 14),
+                      ]))),
+                ]),
+              )),
+            ),
+          ),
+        ),
+      ),
+    ).animate().fadeIn(duration: 200.ms).scale(begin: const Offset(0.9, 0.9), end: const Offset(1, 1));
+  }
+
+  Widget _buildConnecting() => Scaffold(
+    backgroundColor: _bg,
+    body: Center(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+      Container(
+        width: 72, height: 72,
+        decoration: BoxDecoration(
+          gradient: const RadialGradient(colors: [_accentBlue, _accentPurple]),
+          borderRadius: BorderRadius.circular(24),
+          boxShadow: [BoxShadow(color: _accentBlue.withOpacity(0.35), blurRadius: 30)]),
+        child: const Icon(Icons.satellite_alt_rounded, color: Colors.white, size: 36),
+      ).animate().scale(duration: 600.ms, curve: Curves.elasticOut),
+      const SizedBox(height: 24),
+      Text('Connecting to Fleet…', style: GoogleFonts.rajdhani(color: _textPrimary, fontSize: 20, fontWeight: FontWeight.w700, letterSpacing: 1.2)),
+      const SizedBox(height: 8),
+      Text('Establishing real-time satellite link', style: GoogleFonts.rajdhani(color: _textMuted, fontSize: 14)),
+      const SizedBox(height: 28),
+      SizedBox(width: 200, child: LinearProgressIndicator(color: _accentBlue, backgroundColor: _border)),
+    ])),
+  );
+
+  Widget _buildSpeedHud(_VState? s) {
+    final spd      = s?.speed ?? 0.0;
+    final isMoving = spd > 0;
+    final color    = isMoving ? (spd > 80 ? _statusRed : spd > 40 ? _statusOrange : _statusGreen) : _textMuted;
+    return Positioned(
+      right: 12, top: 115,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 300),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: _card.withOpacity(0.98), borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: color.withOpacity(0.55), width: 1.5),
+          boxShadow: [
+            BoxShadow(color: color.withOpacity(0.30), blurRadius: 18),
+            BoxShadow(color: Colors.black.withOpacity(0.4), blurRadius: 8)]),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ShaderMask(
+            shaderCallback: (r) => LinearGradient(colors: isMoving
+                ? [color, color.withOpacity(0.8)] : [_textMuted, _textMuted.withOpacity(0.7)]).createShader(r),
+            child: Text(spd.toStringAsFixed(0),
+                style: GoogleFonts.orbitron(color: Colors.white, fontSize: 32, fontWeight: FontWeight.w900))),
+          Text('km/h', style: GoogleFonts.rajdhani(color: _textSub, fontSize: 11, letterSpacing: 1, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 6),
+          AnimatedBuilder(animation: _pulseCtrl, builder: (_, __) => Container(
+            width: 8, height: 8,
+            decoration: BoxDecoration(
+              color: color.withOpacity(isMoving ? 0.5 + 0.5 * _pulseCtrl.value : 0.4),
+              shape: BoxShape.circle,
+              boxShadow: isMoving ? [BoxShadow(color: color.withOpacity(0.5), blurRadius: 8)] : []))),
+        ])),
+    ).animate().slideX(begin: 1, end: 0, duration: 500.ms, curve: Curves.easeOutCubic);
+  }
+
+  Widget _buildFollowBtn(VehicleModel v) => Positioned(
+    right: 12, bottom: 210,
+    child: GestureDetector(
+      onTap: () {
+        setState(() => _followCam = !_followCam);
+        if (_followCam) {
+          final s = _states[v.id];
+          if (s != null) _smoothFollowCamera(s.smoothPos, s.heading);
+        }
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        width: 44, height: 44,
+        decoration: BoxDecoration(
+          color: _followCam ? _accentBlue.withOpacity(0.28) : _card.withOpacity(0.97),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: _followCam ? _accentBlue.withOpacity(0.75) : _border),
+          boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.35), blurRadius: 10)]),
+        child: Icon(_followCam ? Icons.navigation_rounded : Icons.navigation_outlined,
+            color: _followCam ? _accentBlue : Colors.white, size: 20))));
+
+  Widget _buildFleetStats(List<VehicleModel> vehicles) {
+    final moving  = _states.values.where((s) => s.isMoving).length;
+    final idle    = _states.values.where((s) => s.isIdle).length;
+    final parked  = _states.values.where((s) => s.isParked).length;
+    final offline = vehicles.where((v) => !v.isOnline).length;
+    return Positioned(
+      left: 12, bottom: 200,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: _card.withOpacity(0.98), borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: _border),
+          boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.35), blurRadius: 20)]),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('FLEET STATUS', style: GoogleFonts.rajdhani(
+              color: _textPrimary, fontSize: 8, fontWeight: FontWeight.w800, letterSpacing: 1.5)),
+          const SizedBox(height: 6),
+          _sRow(Icons.speed_rounded,         'Moving',  '$moving',  _statusGreen),
+          const SizedBox(height: 4),
+          _sRow(Icons.pause_circle_rounded,  'Idle',    '$idle',    _statusOrange),
+          const SizedBox(height: 4),
+          _sRow(Icons.local_parking_rounded, 'Static',  '$parked',  _accentBlue),
+          const SizedBox(height: 4),
+          _sRow(Icons.wifi_off_rounded,      'Offline', '$offline', _textMuted),
+        ])));
+  }
+
+  Widget _sRow(IconData icon, String label, String val, Color color) =>
+      Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(icon, color: color, size: 12),
+        const SizedBox(width: 6),
+        Text(label, style: TextStyle(color: _textSub, fontSize: 10, fontWeight: FontWeight.w600)),
+        const SizedBox(width: 8),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          decoration: BoxDecoration(color: color.withOpacity(0.22), borderRadius: BorderRadius.circular(5)),
+          child: Text(val, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w900))),
+      ]);
+
+ Widget _buildVehicleList(List<VehicleModel> vehicles) {
+    return Positioned.fill(
+      child: GestureDetector(
+        onTap: () => setState(() => _sidebarOpen = false),
         child: Container(
           color: Colors.black.withOpacity(0.55),
           child: Align(
@@ -1031,125 +2775,118 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
               onTap: () {},
               child: SafeArea(
                 child: Container(
-                  margin: const EdgeInsets.only(
-                    top: 70, right: 12, bottom: 100),
+                  margin: const EdgeInsets.only(top: 68, right: 12, bottom: 110),
                   width: 200,
                   decoration: BoxDecoration(
-                    color: _cardDark,
+                    color: _card,
                     borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: Colors.white10),
-                    boxShadow: [BoxShadow(
-                      color: Colors.black.withOpacity(0.4),
-                      blurRadius: 24)],
+                    border: Border.all(color: _border),
+                    boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.4), blurRadius: 24)],
                   ),
                   child: Column(children: [
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 12, 8, 8),
+                      padding: const EdgeInsets.fromLTRB(14, 12, 10, 8),
                       child: Row(children: [
                         Text('Fleet (${vehicles.length})',
-                          style: GoogleFonts.rajdhani(
-                            color: Colors.white70, fontSize: 13,
-                            fontWeight: FontWeight.w700, letterSpacing: 0.8)),
+                            style: GoogleFonts.rajdhani(
+                                color: _textPrimary, fontSize: 13, fontWeight: FontWeight.w800)),
                         const Spacer(),
                         GestureDetector(
-                          onTap: () =>
-                            setState(() => _sidebarVisible = false),
-                          child: const Icon(Icons.close_rounded,
-                            color: Colors.white38, size: 18)),
+                          onTap: () => setState(() => _sidebarOpen = false),
+                          child: Icon(Icons.close_rounded, color: Colors.white, size: 18)),
                       ]),
                     ),
-                    const Divider(height: 1, color: Colors.white10),
+                    Container(height: 1, color: _border),
                     Expanded(
                       child: ListView.builder(
                         padding: const EdgeInsets.symmetric(vertical: 6),
                         itemCount: vehicles.length,
                         itemBuilder: (_, i) {
-                          final v          = vehicles[i];
-                          final isSelected = v.id == _activeId;
-                          final vColor     = v.vehicleColor;
-                          final s          = _states[v.id];
-                          final displaySpeed =
-                              s?.speed.toStringAsFixed(0) ?? '0';
-
+                          final v     = vehicles[i];
+                          final isSel = v.id == _activeId;
+                          final s     = _states[v.id];
+                          final color = vehicleTypeColor(v.vehicleTypeKey);
                           return GestureDetector(
                             onTap: () {
                               _selectVehicle(v);
-                              setState(() => _sidebarVisible = false);
+                              setState(() => _sidebarOpen = false);
                             },
                             child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 200),
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 3),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 8),
+                              duration: const Duration(milliseconds: 180),
+                              margin: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
                               decoration: BoxDecoration(
-                                color: isSelected
-                                  ? vColor.withOpacity(0.12)
-                                  : Colors.transparent,
+                                color: isSel ? color.withOpacity(0.18) : Colors.transparent,
                                 borderRadius: BorderRadius.circular(12),
                                 border: Border.all(
-                                  color: isSelected
-                                    ? vColor.withOpacity(0.4)
-                                    : Colors.transparent),
+                                    color: isSel ? color.withOpacity(0.55) : Colors.transparent),
                               ),
                               child: Row(children: [
-                                Stack(children: [
-                                  Icon(v.vehicleIcon,
-                                    color: isSelected
-                                      ? vColor : Colors.white38,
-                                    size: 20),
-                                  if (s?.isMoving ?? false)
+                                Container(
+                                  width: 36,
+                                  height: 36,
+                                  decoration: BoxDecoration(
+                                    color: color.withOpacity(0.18),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(color: color.withOpacity(0.40)),
+                                  ),
+                                  child: Stack(children: [
+                                    Center(child: VehicleImageWidget(
+                                        type: v.vehicleTypeKey,
+                                        color: color,
+                                        size: 24,
+                                        showGlow: false)),
                                     Positioned(
                                       right: 0, top: 0,
                                       child: AnimatedBuilder(
                                         animation: _pulseCtrl,
                                         builder: (_, __) => Container(
-                                          width: 6, height: 6,
+                                          width: 7, height: 7,
                                           decoration: BoxDecoration(
-                                            color: _statusGreen.withOpacity(
-                                              0.6 + 0.4 * _pulseCtrl.value),
+                                            color: (s?.isOnline ?? v.isOnline)
+                                                ? ((s?.isMoving ?? false)
+                                                    ? _statusGreen.withOpacity(0.6 + 0.4 * _pulseCtrl.value)
+                                                    : _statusOrange.withOpacity(0.9))
+                                                : Colors.white24,
                                             shape: BoxShape.circle,
-                                            border: Border.all(
-                                              color: _cardDark, width: 1),
+                                            border: Border.all(color: _card, width: 1.2),
                                           ),
                                         ),
                                       ),
                                     ),
-                                ]),
-                                const SizedBox(width: 10),
+                                  ]),
+                                ),
+                                const SizedBox(width: 9),
                                 Expanded(
                                   child: Column(
-                                    crossAxisAlignment:
-                                      CrossAxisAlignment.start,
+                                    crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
                                       Text(v.displayName,
-                                        style: TextStyle(
-                                          color: isSelected
-                                            ? vColor : Colors.white70,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w700),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis),
-                                      Text('$displaySpeed km/h',
-                                        style: const TextStyle(
-                                          color: Colors.white30, fontSize: 9)),
+                                          style: TextStyle(
+                                              color: isSel ? color : _textPrimary,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w800),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis),
+                                      Text('${(s?.speed ?? v.speed).toStringAsFixed(0)} km/h',
+                                          style: TextStyle(
+                                              color: _textSub,
+                                              fontSize: 9,
+                                              fontWeight: FontWeight.w600)),
                                     ],
                                   ),
                                 ),
                                 if (s?.isMoving ?? false)
                                   Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5, vertical: 2),
+                                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                                     decoration: BoxDecoration(
-                                      color: _statusGreen.withOpacity(0.15),
-                                      borderRadius: BorderRadius.circular(5),
-                                    ),
-                                    child: Text('LIVE',
-                                      style: TextStyle(
-                                        color: _statusGreen,
-                                        fontSize: 8,
-                                        fontWeight: FontWeight.w800)),
-                                  ),
+                                        color: _statusGreen.withOpacity(0.20),
+                                        borderRadius: BorderRadius.circular(5)),
+                                    child: const Text('LIVE',
+                                        style: TextStyle(
+                                            color: _statusGreen,
+                                            fontSize: 8,
+                                            fontWeight: FontWeight.w900))),
                               ]),
                             ),
                           );
@@ -1166,106 +2903,61 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
     );
   }
 
-  // ── LIVE STATS ────────────────────────────────────────────────────────────────
-  Widget _buildLiveStats(List<VehicleModel> vehicles) {
-    final moving  = _states.values.where((s) => s.isMoving).length;
-    final idle    = _states.values.where((s) => s.isIdle).length;
-    final parked  = _states.values.where((s) => s.isParked).length;
-    final offline = vehicles.where((v) => !v.isOnline).length;
-
-    return Positioned(
-      left: 12, bottom: 100,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: _cardMid.withOpacity(0.92),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white10),
-          boxShadow: [BoxShadow(
-            color: Colors.black.withOpacity(0.3), blurRadius: 20)],
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('FLEET STATUS',
-              style: GoogleFonts.rajdhani(
-                color: Colors.white30, fontSize: 8,
-                fontWeight: FontWeight.w700, letterSpacing: 1.5)),
-            const SizedBox(height: 6),
-            _statRow(Icons.directions_car_rounded,
-              'Moving',  '$moving',  _statusGreen),
-            const SizedBox(height: 4),
-            _statRow(Icons.pause_circle_rounded,
-              'Idle',    '$idle',    _statusOrange),
-            const SizedBox(height: 4),
-            _statRow(Icons.local_parking_rounded,
-              'Parked',  '$parked',  _accentBlue),
-            const SizedBox(height: 4),
-            _statRow(Icons.wifi_off_rounded,
-              'Offline', '$offline', Colors.white30),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _statRow(IconData icon, String label, String val, Color color) =>
-    Row(mainAxisSize: MainAxisSize.min, children: [
-      Icon(icon, color: color, size: 11),
-      const SizedBox(width: 5),
-      Text(label,
-        style: const TextStyle(color: Colors.white38, fontSize: 9)),
-      const SizedBox(width: 6),
-      Container(
-        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-        decoration: BoxDecoration(
-          color: color.withOpacity(0.15),
-          borderRadius: BorderRadius.circular(5),
-        ),
-        child: Text(val, style: TextStyle(
-          color: color, fontSize: 9, fontWeight: FontWeight.bold)),
-      ),
-    ]);
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  //  BOTTOM PANEL — GPS-focused, no fuel
-  // ═══════════════════════════════════════════════════════════════════════════
+  // ── Bottom panel ──────────────────────────────────────────────────────────
   Widget _buildBottomPanel(VehicleModel v, _VState? s) {
-    final interp   = _interpolators[v.id];
-    final speed    = s?.speed    ?? v.speed;
-    final lastSeen = s?.lastSeen ?? v.lastUpdate;
-    final heading  = interp?.currentHeading ?? s?.heading ?? v.heading;
-    final vColor   = v.vehicleColor;
-    final isMoving = s?.isMoving ?? false;
-    final isIdle   = s?.isIdle   ?? false;
-    final isParked = s?.isParked ?? false;
+    final interp    = _roadInterps[v.id];
+    final speed     = s?.speed ?? v.speed;
+    final heading   = interp?.currentHeading ?? s?.heading ?? v.heading;
+    final vColor    = vehicleTypeColor(v.vehicleTypeKey);
+    final isMoving  = s?.isMoving ?? false;
+    final isOnline  = s?.isOnline ?? v.isOnline;
+    final ignOn     = s?.ignitionOn ?? false;
+    final sats      = s?.gpsSatellites ?? 0;
+    final batt      = s?.batteryVoltage ?? 0.0;
 
-    // GPS quality
-    final gpsOk       = v.gpsSignal;
-    final satellites  = s?.gpsSatellites ?? 0;
-    final accuracy    = s?.gpsAccuracy   ?? 0.0;
+    final todayKm   = _wanwayTodayKm[v.id] != null
+        ? (_wanwayTodayKm[v.id]! + (_todayDistGpsAccum[v.id] ?? 0.0))
+        : (s?.todayDistanceKm ?? 0.0);
+    final totalKm   = _wanwayTotalKm[v.id] ?? s?.totalDistanceKm ?? 0.0;
 
-    // Distance & trip
-    final todayKm    = s?.todayDistanceKm ?? 0.0;
-    final totalKm    = s?.totalDistanceKm ?? 0.0;
-    final sessionKm  = s?.distanceKm      ?? 0.0;
-    final maxSpd     = s?.maxSpeedKmh     ?? 0.0;
-    final stopCount  = s?.stopCount       ?? 0;
+    final engineSecs = s?.todayEngineSeconds ?? (_todayEngineSecsLocal[v.id] ?? 0);
+    final engineHrs  = engineSecs / 3600.0;
 
-    final statusColor = isMoving ? _statusGreen
-        : isIdle   ? _statusOrange
-        : isParked ? _accentBlue
-        : Colors.white30;
-    final statusLabel = isMoving ? 'MOVING'
-        : isIdle   ? 'IDLE'
-        : isParked ? 'PARKED'
-        : 'OFFLINE';
-    final statusIcon  = isMoving ? Icons.speed_rounded
-        : isIdle   ? Icons.pause_circle_outline_rounded
-        : isParked ? Icons.local_parking_rounded
-        : Icons.wifi_off_rounded;
+    final maxSpd    = s?.maxSpeedKmh ?? 0.0;
+    final stopCount = s?.stopCount ?? 0;
+    final parkedFor = s?.parkedFor ?? Duration.zero;
+    final gpsOk     = sats >= 3 && isOnline;
+    final lat       = s?.smoothPos.latitude  ?? 0.0;
+    final lng       = s?.smoothPos.longitude ?? 0.0;
+    final liveCount = _liveRecords[v.id]?.length ?? 0;
 
-    final loc = v.formattedLocation;
+    final todayFromBackend = s?.todayDistFromBackend ?? _wanwayTodayKm.containsKey(v.id);
+    final displayAddress   = _getDisplayAddress(v);
+
+    final Color statusColor;
+    final String statusLabel;
+    if (isMoving)       { statusColor = _statusGreen;  statusLabel = 'MOVING'; }
+    else if (!isOnline) { statusColor = _statusRed;    statusLabel = 'OFFLINE'; }
+    else if (ignOn)     { statusColor = _statusOrange; statusLabel = 'IDLE'; }
+    else                { statusColor = _accentBlue;   statusLabel = 'STATIC'; }
+
+    final batColor = batt >= 12.0 ? _statusGreen : batt >= 10.0 ? _statusOrange : batt > 0 ? _statusRed : _textMuted;
+
+    String engineHrsStr;
+    if (engineSecs > 0) {
+      final h      = engineSecs ~/ 3600;
+      final m      = (engineSecs % 3600) ~/ 60;
+      final secRem = engineSecs % 60;
+      if (h > 0)      engineHrsStr = m > 0 ? '${h}h ${m}m' : '${h}h';
+      else if (m > 0) engineHrsStr = '${m}m ${secRem}s';
+      else            engineHrsStr = '${secRem}s';
+    } else { engineHrsStr = '—'; }
+
+    final todayKmStr = todayKm > 0 ? '${todayKm.toStringAsFixed(1)} km' : '—';
+    final totalKmStr = totalKm > 0 ? '${totalKm.toStringAsFixed(0)} km' : '—';
+
+    // FIX-15: show road-snap indicator in badge
+    final bool isRoadSnapped = _kRoadsApiKey != 'YOUR_GOOGLE_MAPS_ROADS_API_KEY';
 
     return Positioned(
       bottom: 0, left: 0, right: 0,
@@ -1277,517 +2969,588 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
         },
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 380),
-          curve: Curves.easeOutCubic,
+          curve:    Curves.easeOutCubic,
           decoration: BoxDecoration(
-            color: _cardDark,
-            borderRadius:
-              const BorderRadius.vertical(top: Radius.circular(28)),
-            border: Border.all(color: vColor.withOpacity(0.18)),
+            color: _card,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            border: Border.all(color: vColor.withOpacity(0.20)),
             boxShadow: [
-              BoxShadow(
-                color: vColor.withOpacity(0.12), blurRadius: 32,
-                offset: const Offset(0, -10)),
-              BoxShadow(
-                color: Colors.black.withOpacity(0.5), blurRadius: 20),
-            ],
-          ),
+              BoxShadow(color: vColor.withOpacity(0.12), blurRadius: 30, offset: const Offset(0, -6)),
+              BoxShadow(color: Colors.black.withOpacity(0.45), blurRadius: 20)]),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-
-            // ── Drag handle + collapsed summary ──────────────────────────
+            Container(height: 2,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(colors: [
+                  Colors.transparent, vColor.withOpacity(0.9),
+                  _accentPurple.withOpacity(0.5), Colors.transparent]),
+                borderRadius: const BorderRadius.vertical(top: Radius.circular(24)))),
             GestureDetector(
-              onTap: () =>
-                setState(() => _panelExpanded = !_panelExpanded),
+              onTap: () => setState(() => _panelExpanded = !_panelExpanded),
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(0, 14, 0, 10),
-                child: Column(children: [
-                  Container(
-                    width: 40, height: 4,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(colors: [
-                        vColor.withOpacity(0.5),
-                        vColor.withOpacity(0.2)]),
-                      borderRadius: BorderRadius.circular(10)),
-                  ),
-                  const SizedBox(height: 6),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 20),
-                    child: Row(children: [
-                      Icon(v.vehicleIcon, color: vColor, size: 18),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(v.displayName,
-                          style: GoogleFonts.rajdhani(
-                            color: Colors.white, fontSize: 16,
-                            fontWeight: FontWeight.w700),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis)),
+                padding: const EdgeInsets.fromLTRB(0, 10, 0, 0),
+                child: Center(child: Container(
+                  width: 36, height: 3,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(colors: [vColor.withOpacity(0.6), vColor.withOpacity(0.25)]),
+                    borderRadius: BorderRadius.circular(10)))))),
 
-                      // Status badge
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: statusColor.withOpacity(0.15),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: statusColor.withOpacity(0.4))),
-                        child: Row(mainAxisSize: MainAxisSize.min,
-                          children: [
-                          Icon(statusIcon, color: statusColor, size: 11),
-                          const SizedBox(width: 4),
-                          if (isMoving)
-                            AnimatedBuilder(
-                              animation: _pulseCtrl,
-                              builder: (_, __) => Container(
-                                width: 4, height: 4,
-                                margin: const EdgeInsets.only(right: 4),
-                                decoration: BoxDecoration(
-                                  color: statusColor.withOpacity(
-                                    0.5 + 0.5 * _pulseCtrl.value),
-                                  shape: BoxShape.circle),
-                              ),
-                            ),
-                          Text(statusLabel,
-                            style: GoogleFonts.rajdhani(
-                              color: statusColor, fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 0.8)),
-                        ]),
-                      ),
-                      const SizedBox(width: 12),
-
-                      // Live speed readout
-                      ShaderMask(
-                        shaderCallback: (r) => LinearGradient(
-                          colors: isMoving
-                            ? [_statusGreen, const Color(0xff00bcd4)]
-                            : [Colors.white30, Colors.white70],
-                        ).createShader(r),
-                        child: Text(speed.toStringAsFixed(0),
-                          style: GoogleFonts.orbitron(
-                            color: Colors.white, fontSize: 26,
-                            fontWeight: FontWeight.w900)),
-                      ),
-                      const SizedBox(width: 4),
-                      Text('km/h', style: GoogleFonts.rajdhani(
-                        color: Colors.white38, fontSize: 10)),
-                    ]),
-                  ),
-                ]),
-              ),
-            ),
-
-            // ── EXPANDED GPS DETAILS ──────────────────────────────────────
-            if (_panelExpanded) ...[
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 0),
-                child: Column(children: [
-
-                  // Contact / POC row
-                  if ((v.pocName ?? '').isNotEmpty ||
-                      v.displayContact.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Row(children: [
-                        if ((v.pocName ?? '').isNotEmpty) ...[
-                          Icon(Icons.person_rounded, color: vColor, size: 13),
-                          const SizedBox(width: 4),
-                          Flexible(child: Text(v.pocName!,
-                            style: GoogleFonts.rajdhani(
-                              color: vColor, fontSize: 13,
-                              fontWeight: FontWeight.w600),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis)),
-                          const SizedBox(width: 12),
-                        ],
-                        if (v.displayContact.isNotEmpty) ...[
-                          const Icon(Icons.phone_rounded,
-                            color: Colors.white30, size: 12),
-                          const SizedBox(width: 4),
-                          Flexible(child: Text(v.displayContact,
-                            style: GoogleFonts.rajdhani(
-                              color: Colors.white30, fontSize: 12),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis)),
-                        ],
-                        const Spacer(),
-                        const Icon(Icons.access_time_rounded,
-                          color: Colors.white24, size: 11),
-                        const SizedBox(width: 3),
-                        Text(_timeAgo(lastSeen),
-                          style: GoogleFonts.rajdhani(
-                            color: Colors.white24, fontSize: 11)),
-                      ]),
-                    ),
-
-                  // Divider
-                  Container(
-                    height: 1,
-                    margin: const EdgeInsets.only(bottom: 14),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(colors: [
-                        Colors.transparent,
-                        vColor.withOpacity(0.3),
-                        Colors.transparent,
-                      ]),
-                    ),
-                  ),
-
-                  // ── ROW 1: GPS signal · Satellites · Accuracy ───────────
+            // ── Vehicle header ────────────────────────────────────────────
+            Container(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+              decoration: BoxDecoration(border: Border(bottom: BorderSide(color: _border))),
+              child: Row(children: [
+                Container(
+                  width: 40, height: 40,
+                  decoration: BoxDecoration(color: vColor.withOpacity(0.18), borderRadius: BorderRadius.circular(12), border: Border.all(color: vColor.withOpacity(0.45))),
+                  child: Center(child: VehicleImageWidget(type: v.vehicleTypeKey, color: vColor, size: 26, showGlow: false))),
+                const SizedBox(width: 10),
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(v.displayName, style: GoogleFonts.rajdhani(
+                      color: _textPrimary, fontSize: 15, fontWeight: FontWeight.w800),
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                  const SizedBox(height: 2),
                   Row(children: [
-                    Expanded(child: _tile(
-                      icon:  Icons.gps_fixed_rounded,
-                      color: gpsOk ? _statusGreen : _statusRed,
-                      label: 'GPS Signal',
-                      value: gpsOk ? 'Strong' : 'Weak',
-                      badge: gpsOk ? 'FIXED' : 'LOST',
-                      warn:  !gpsOk,
-                    )),
-                    _vDiv(),
-                    Expanded(child: _tile(
-                      icon:  Icons.cell_tower_rounded,
-                      color: satellites >= 6
-                          ? _statusGreen
-                          : satellites >= 3
-                              ? _statusOrange
-                              : _statusRed,
-                      label: 'Satellites',
-                      value: '$satellites',
-                      badge: satellites >= 6
-                          ? 'GOOD'
-                          : satellites >= 3 ? 'OK' : 'LOW',
-                      warn:  satellites < 3,
-                    )),
-                    _vDiv(),
-                    Expanded(child: _tile(
-                      icon:  Icons.my_location_rounded,
-                      color: accuracy <= 10
-                          ? _statusGreen
-                          : accuracy <= 30
-                              ? _statusOrange
-                              : _statusRed,
-                      label: 'Accuracy',
-                      value: accuracy > 0
-                          ? '±${accuracy.toStringAsFixed(0)}m'
-                          : '—',
-                      badge: accuracy <= 10
-                          ? 'HIGH'
-                          : accuracy <= 30 ? 'MED' : 'LOW',
-                      warn:  accuracy > 30,
-                    )),
-                  ]),
-
-                  const SizedBox(height: 10),
-
-                  // ── ROW 2: Drive time · Today's km · Session km ─────────
-                  ValueListenableBuilder<void>(
-                    valueListenable: _driveTick,
-                    builder: (_, __, ___) {
-                      final dur = _states[v.id]?.driveTime ?? Duration.zero;
-                      return Row(children: [
-                        Expanded(child: _tile(
-                          icon:  Icons.timer_rounded,
-                          color: vColor,
-                          label: 'Drive Time',
-                          value: _fmtDur(dur),
-                          badge: 'TODAY',
-                        )),
-                        _vDiv(),
-                        Expanded(child: _tile(
-                          icon:  Icons.today_rounded,
-                          color: vColor,
-                          label: 'Today Dist.',
-                          value: '${todayKm.toStringAsFixed(1)} km',
-                          badge: 'TODAY',
-                        )),
-                        _vDiv(),
-                        Expanded(child: _tile(
-                          icon:  Icons.route_rounded,
-                          color: vColor,
-                          label: 'Session',
-                          value: '${sessionKm.toStringAsFixed(1)} km',
-                          badge: 'TRIP',
-                        )),
-                      ]);
-                    },
-                  ),
-
-                  const SizedBox(height: 10),
-
-                  // ── ROW 3: Total odometer · Max speed · Stops ───────────
-                  Row(children: [
-                    Expanded(child: _tile(
-                      icon:  Icons.speed_rounded,
-                      color: _accentPurple,
-                      label: 'Total Dist.',
-                      value: totalKm > 0
-                          ? '${(totalKm / 1000).toStringAsFixed(1)}k km'
-                          : '0 km',
-                      badge: 'ODO',
-                    )),
-                    _vDiv(),
-                    Expanded(child: _tile(
-                      icon:  Icons.flash_on_rounded,
-                      color: maxSpd > 80 ? _statusRed : _statusOrange,
-                      label: 'Max Speed',
-                      value: '${maxSpd.toStringAsFixed(0)} km/h',
-                      badge: 'PEAK',
-                      warn:  maxSpd > 100,
-                    )),
-                    _vDiv(),
-                    Expanded(child: _tile(
-                      icon:  Icons.explore_rounded,
-                      color: vColor,
-                      label: 'Heading',
-                      value: _headingLabel(heading),
-                      badge: '${heading.toStringAsFixed(0)}°',
-                    )),
-                  ]),
-
-                  const SizedBox(height: 12),
-
-                  // ── Location row ─────────────────────────────────────────
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12, vertical: 9),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.04),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: Colors.white10),
-                    ),
-                    child: Row(children: [
+                    AnimatedBuilder(animation: _pulseCtrl, builder: (_, __) => Container(
+                      width: 6, height: 6,
+                      decoration: BoxDecoration(
+                          color: statusColor.withOpacity(isMoving ? 0.6 + 0.4 * _pulseCtrl.value : 1.0),
+                          shape: BoxShape.circle))),
+                    const SizedBox(width: 5),
+                    Text(statusLabel, style: GoogleFonts.rajdhani(color: statusColor, fontSize: 12, fontWeight: FontWeight.w900)),
+                    const SizedBox(width: 8),
+                    Text(_timeAgo(s?.lastSeen ?? v.lastUpdate),
+                        style: GoogleFonts.rajdhani(color: _textSub, fontSize: 10, fontWeight: FontWeight.w600)),
+                    // FIX-15: road-snap badge
+                    if (isRoadSnapped) ...[
+                      const SizedBox(width: 6),
                       Container(
-                        padding: const EdgeInsets.all(6),
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                         decoration: BoxDecoration(
-                          color: vColor.withOpacity(0.15),
-                          borderRadius: BorderRadius.circular(9)),
-                        child: Icon(Icons.location_on_rounded,
-                          color: vColor, size: 13),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(child: Text(loc,
+                          color: _statusGreen.withOpacity(0.18),
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: _statusGreen.withOpacity(0.45))),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          const Icon(Icons.alt_route_rounded, color: _statusGreen, size: 8),
+                          const SizedBox(width: 2),
+                          Text('ON ROAD', style: GoogleFonts.rajdhani(
+                              color: _statusGreen, fontSize: 7, fontWeight: FontWeight.w900)),
+                        ])),
+                    ],
+                  ]),
+                ])),
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 300),
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: (ignOn ? _statusGreen : _statusRed).withOpacity(0.18),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: (ignOn ? _statusGreen : _statusRed).withOpacity(0.55))),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    AnimatedBuilder(animation: _pulseCtrl, builder: (_, __) => Container(
+                      width: 5, height: 5,
+                      decoration: BoxDecoration(shape: BoxShape.circle,
+                          color: (ignOn ? _statusGreen : _statusRed)
+                              .withOpacity(ignOn ? 0.5 + 0.5 * _pulseCtrl.value : 1.0)))),
+                    const SizedBox(width: 4),
+                    Text(ignOn ? 'ENGINE ON' : 'ENGINE OFF',
                         style: GoogleFonts.rajdhani(
-                          color: Colors.white60, fontSize: 12),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis)),
-                      GestureDetector(
-                        onTap: () => _selectVehicle(v),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 5),
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(colors: [
-                              vColor.withOpacity(0.3),
-                              vColor.withOpacity(0.1)]),
-                            borderRadius: BorderRadius.circular(9),
-                            border: Border.all(
-                              color: vColor.withOpacity(0.4))),
-                          child: Text('Focus',
-                            style: GoogleFonts.rajdhani(
-                              color: vColor, fontSize: 11,
-                              fontWeight: FontWeight.w700)),
-                        ),
-                      ),
+                            color: ignOn ? _statusGreen : _statusRed,
+                            fontSize: 9, fontWeight: FontWeight.w900)),
+                  ])),
+              ])),
+
+            if (_panelExpanded) ...[
+              _infoRow(
+                _infoCell(Icons.cell_tower_rounded, gpsOk ? _statusGreen : _statusRed,
+                    'GPS Signal', gpsOk ? 'Fixed ($sats sats)' : 'No Signal',
+                    gpsOk ? 'STRONG' : 'WEAK', warn: !gpsOk),
+                _infoCell(Icons.today_rounded, _accentPurple, 'Today Distance', todayKmStr,
+                    todayFromBackend ? '24HR DATA' : 'SESSION')),
+              _rowDiv(),
+              _infoRow(
+                _infoCell(Icons.show_chart_rounded, _accentBlue, 'Odometer', totalKmStr, 'TOTAL KM'),
+                _infoCell(Icons.bolt_rounded, ignOn ? _statusGreen : _statusRed,
+                    'Ignition',
+                    ignOn ? 'ON' : 'OFF${parkedFor.inSeconds > 60 ? " (${_fmtParked(parkedFor)})" : ""}',
+                    ignOn ? 'ENGINE ON' : 'ENGINE OFF', warn: !ignOn && isOnline)),
+              _rowDiv(),
+              _infoRow(
+                _infoCell(Icons.battery_charging_full_rounded, batColor, 'Battery',
+                    batt > 0 ? '${batt.toStringAsFixed(1)} V' : '—', null),
+                _infoCell(Icons.timer_rounded, engineSecs > 0 ? _statusGreen : _textMuted,
+                    'Today Run Time', engineHrsStr,
+                    engineSecs > 3600 ? '${engineHrs.toStringAsFixed(1)} hrs' : 'LIVE')),
+              _rowDiv(),
+              _infoRow(
+                _infoCell(Icons.crop_free_rounded, _geofenceColor, 'Geofences',
+                    '${_geofences.where((f) => f.vehicleId == v.id || f.vehicleId == "all").length} active', null),
+                _infoCell(Icons.speed_rounded, maxSpd > 100 ? _statusRed : _accentPurple,
+                    'Max Speed Today',
+                    maxSpd > 0 ? '${maxSpd.toStringAsFixed(0)} km/h' : '—', 'PEAK')),
+              _rowDiv(),
+              _infoRow(
+                _infoCell(Icons.stop_circle_rounded, _statusOrange, 'Stops Today',
+                    stopCount > 0 ? '$stopCount stops' : '0 stops', null),
+                _infoCell(Icons.local_parking_rounded,
+                    parkedFor.inMinutes > 0 ? _accentBlue : _textMuted,
+                    'Parked For',
+                    parkedFor.inSeconds > 0 ? _fmtParked(parkedFor) : '—', null)),
+              _rowDiv(),
+
+              if (lat != 0.0 && lng != 0.0)
+                GestureDetector(
+                  onTap: () => _openMaps(lat, lng),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                    decoration: BoxDecoration(border: Border(bottom: BorderSide(color: _border))),
+                    child: Row(children: [
+                      const Icon(Icons.language_rounded, color: Colors.white, size: 13),
+                      const SizedBox(width: 8),
+                      Flexible(child: Text('${lat.toStringAsFixed(6)}, ${lng.toStringAsFixed(6)}',
+                          style: GoogleFonts.rajdhani(color: _textPrimary, fontSize: 11,
+                              fontWeight: FontWeight.w800, letterSpacing: 0.5),
+                          maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    ]))),
+
+              GestureDetector(
+                onTap: () => _openMaps(lat, lng),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  decoration: BoxDecoration(border: Border(bottom: BorderSide(color: _border))),
+                  child: Row(children: [
+                    const Icon(Icons.location_on_rounded, color: Colors.white, size: 14),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text(displayAddress,
+                        style: GoogleFonts.rajdhani(color: _textSub, fontSize: 11, fontWeight: FontWeight.w700),
+                        maxLines: 2, overflow: TextOverflow.ellipsis)),
+                    const SizedBox(width: 6),
+                    Container(width: 24, height: 24,
+                        decoration: BoxDecoration(color: _cardM, borderRadius: BorderRadius.circular(7)),
+                        child: const Icon(Icons.chevron_right_rounded, color: Colors.white, size: 16)),
+                  ]))),
+
+              Container(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: _border))),
+                child: Row(children: [
+                  Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('CURRENT SPEED', style: GoogleFonts.rajdhani(
+                        color: _textSub, fontSize: 8, fontWeight: FontWeight.w800, letterSpacing: 1)),
+                    const SizedBox(height: 2),
+                    Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
+                      Text(speed.toStringAsFixed(0), style: GoogleFonts.orbitron(
+                          color: isMoving ? _statusGreen : _statusOrange, fontSize: 26, fontWeight: FontWeight.w900)),
+                      const SizedBox(width: 4),
+                      Text('km/h', style: GoogleFonts.rajdhani(color: _textSub, fontSize: 11, fontWeight: FontWeight.w800)),
                     ]),
-                  ),
+                  ]),
+                  const Spacer(),
+                  Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                    Text('HEADING', style: GoogleFonts.rajdhani(
+                        color: _textSub, fontSize: 8, fontWeight: FontWeight.w800, letterSpacing: 1)),
+                    const SizedBox(height: 2),
+                    Row(children: [
+                      Text(_compassLabel(heading), style: GoogleFonts.orbitron(color: vColor, fontSize: 16, fontWeight: FontWeight.w700)),
+                      const SizedBox(width: 3),
+                      Text('${heading.toStringAsFixed(0)}°', style: GoogleFonts.rajdhani(
+                          color: _textSub, fontSize: 11, fontWeight: FontWeight.w700)),
+                    ]),
+                  ]),
+                  const SizedBox(width: 18),
+                  Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                    Text('IGNITION', style: GoogleFonts.rajdhani(
+                        color: _textSub, fontSize: 8, fontWeight: FontWeight.w800, letterSpacing: 1)),
+                    const SizedBox(height: 2),
+                    AnimatedBuilder(animation: _pulseCtrl, builder: (_, __) => Container(
+                      width: 16, height: 16,
+                      decoration: BoxDecoration(
+                        color: ignOn ? _statusGreen.withOpacity(0.3 + 0.2 * _pulseCtrl.value)
+                                     : _statusRed.withOpacity(0.25),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: ignOn ? _statusGreen : _statusRed, width: 2),
+                        boxShadow: ignOn ? [BoxShadow(color: _statusGreen.withOpacity(0.4 + 0.3 * _pulseCtrl.value), blurRadius: 8)] : null))),
+                  ]),
+                ])),
 
-                  const SizedBox(height: 20),
-                ]),
-              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
+                child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
+                  _actionBtn(Icons.history_rounded, _accentPurple, 'History',
+                      () => Navigator.push(context, MaterialPageRoute(builder: (_) => TripHistoryScreen(vehicleId: v.id)))),
+                  _playbackActionBtn(v, liveCount),
+                  _actionBtnHighlight(
+                    Icons.crop_free_rounded,
+                    LinearGradient(colors: [_geofenceColor.withOpacity(0.85), _accentPurple.withOpacity(0.85)]),
+                    Colors.white, 'Geofence', () => _openGeofenceScreen(v),
+                    badge: _geofences.where((f) => f.vehicleId == v.id || f.vehicleId == 'all').isNotEmpty
+                        ? '${_geofences.where((f) => (f.vehicleId == v.id || f.vehicleId == "all") && f.status == GeofenceStatus.active).length}'
+                        : null),
+                  _actionBtn(Icons.terminal_rounded, _statusOrange, 'Commands', () => _showCommandSheet(v)),
+                  _actionBtn(Icons.insert_drive_file_rounded, _accentBlue, 'Report',
+                      () => Navigator.push(context, MaterialPageRoute(builder: (_) => TripHistoryScreen(vehicleId: v.id)))),
+                ])),
+
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                child: Row(children: [
+                  GestureDetector(
+                    onTap: () => setState(() => _showStylePicker = true),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: _kMapStyles[_mapStyleIdx].accent.withOpacity(0.18),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: _kMapStyles[_mapStyleIdx].accent.withOpacity(0.50))),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(_kMapStyles[_mapStyleIdx].icon, color: _kMapStyles[_mapStyleIdx].accent, size: 12),
+                        const SizedBox(width: 5),
+                        Text(_kMapStyles[_mapStyleIdx].label, style: TextStyle(
+                            color: _kMapStyles[_mapStyleIdx].accent, fontSize: 10, fontWeight: FontWeight.w800)),
+                        const SizedBox(width: 4),
+                        Icon(Icons.expand_less_rounded, color: _kMapStyles[_mapStyleIdx].accent, size: 12),
+                      ]))),
+                  const Spacer(),
+                  if (todayFromBackend)
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: _statusGreen.withOpacity(0.15), borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: _statusGreen.withOpacity(0.45))),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        const Icon(Icons.cloud_done_rounded, color: _statusGreen, size: 10),
+                        const SizedBox(width: 4),
+                        Text('24HR DATA', style: GoogleFonts.rajdhani(
+                            color: _statusGreen, fontSize: 8, fontWeight: FontWeight.w800, letterSpacing: 0.5)),
+                      ])),
+                ])),
+              const SizedBox(height: 12),
+
             ] else ...[
-              const SizedBox(height: 8),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: Row(children: [
+                  VehicleImageWidget(type: v.vehicleTypeKey, color: Colors.white, size: 18, showGlow: false),
+                  const SizedBox(width: 7),
+                  Text('${speed.toStringAsFixed(0)} km/h',
+                      style: GoogleFonts.rajdhani(
+                          color: isMoving ? _statusGreen : _textSub,
+                          fontSize: 13, fontWeight: FontWeight.w800)),
+                  const SizedBox(width: 10),
+                  Icon(Icons.cell_tower_rounded, color: sats >= 3 ? _statusGreen : _statusRed, size: 15),
+                  const SizedBox(width: 3),
+                  Text('$sats sats', style: GoogleFonts.rajdhani(color: _textSub, fontSize: 11, fontWeight: FontWeight.w700)),
+                  const SizedBox(width: 10),
+                  AnimatedBuilder(animation: _pulseCtrl, builder: (_, __) => Container(
+                    width: 8, height: 8,
+                    decoration: BoxDecoration(
+                      color: ignOn
+                          ? _statusGreen.withOpacity(0.6 + 0.4 * _pulseCtrl.value)
+                          : _statusRed.withOpacity(0.9),
+                      shape: BoxShape.circle,
+                      boxShadow: ignOn ? [BoxShadow(color: _statusGreen.withOpacity(0.5), blurRadius: 6)] : null))),
+                  const SizedBox(width: 4),
+                  Text(ignOn ? 'IGN ON' : 'IGN OFF',
+                      style: GoogleFonts.rajdhani(
+                          color: ignOn ? _statusGreen : _statusRed,
+                          fontSize: 11, fontWeight: FontWeight.w800)),
+                  const SizedBox(width: 10),
+                  const Icon(Icons.route_rounded, color: Colors.white, size: 13),
+                  const SizedBox(width: 3),
+                  Text(todayKmStr, style: GoogleFonts.rajdhani(color: _textSub, fontSize: 11, fontWeight: FontWeight.w700)),
+                  const Spacer(),
+                  GestureDetector(
+                    onTap: () => setState(() => _panelExpanded = true),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(colors: [vColor.withOpacity(0.40), vColor.withOpacity(0.18)]),
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(color: vColor.withOpacity(0.55))),
+                      child: Text('Details', style: GoogleFonts.rajdhani(
+                          color: vColor, fontSize: 11, fontWeight: FontWeight.w800)))),
+                ])),
             ],
-          ]),
-        ),
+          ])),
       ),
-    ).animate().slideY(
-      begin: 1, end: 0,
-      duration: 600.ms, curve: Curves.easeOutCubic);
+    ).animate().slideY(begin: 1, end: 0, duration: 600.ms, curve: Curves.easeOutCubic);
   }
 
-  // ── TILE WIDGET ───────────────────────────────────────────────────────────────
-  Widget _tile({
-    required IconData icon,
-    required Color color,
-    required String label,
-    required String value,
-    required String badge,
-    bool warn = false,
-  }) {
-    return Column(children: [
-      AnimatedBuilder(
-        animation: _pulseCtrl,
-        builder: (_, __) => Container(
-          padding: const EdgeInsets.all(7),
-          decoration: BoxDecoration(
-            color: color.withOpacity(
-              warn ? 0.1 + 0.05 * _pulseCtrl.value : 0.10),
-            borderRadius: BorderRadius.circular(10),
-            boxShadow: warn
-              ? [BoxShadow(
-                  color: color.withOpacity(
-                    0.2 + 0.2 * _pulseCtrl.value),
-                  blurRadius: 8)]
-              : null,
-          ),
-          child: Icon(icon, color: color, size: 15),
-        ),
-      ),
-      const SizedBox(height: 4),
-      Text(value,
-        style: GoogleFonts.rajdhani(
-          color: Colors.white, fontSize: 12,
-          fontWeight: FontWeight.w700),
-        maxLines: 1, overflow: TextOverflow.ellipsis),
-      Text(label,
-        style: const TextStyle(color: Colors.white30, fontSize: 8),
-        maxLines: 1),
-      const SizedBox(height: 3),
+  Widget _playbackActionBtn(VehicleModel v, int liveCount) {
+    final isMoving = _states[v.id]?.isMoving ?? false;
+    final color    = isMoving ? _statusGreen : _statusGreen.withOpacity(0.7);
+    return GestureDetector(
+      onTap: () => _openPlaybackScreen(v),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Stack(clipBehavior: Clip.none, children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 300),
+            width: 38, height: 38,
+            decoration: BoxDecoration(
+              color: color.withOpacity(0.18), shape: BoxShape.circle,
+              border: Border.all(color: color.withOpacity(isMoving ? 0.70 : 0.35), width: isMoving ? 2.0 : 1.0),
+              boxShadow: isMoving ? [BoxShadow(color: color.withOpacity(0.40), blurRadius: 10)] : null),
+            child: Icon(Icons.play_circle_outline_rounded, color: color, size: 18)),
+          if (isMoving)
+            Positioned(right: -2, top: -2,
+              child: AnimatedBuilder(animation: _pulseCtrl, builder: (_, __) => Container(
+                width: 10, height: 10,
+                decoration: BoxDecoration(
+                    color: _statusGreen.withOpacity(0.6 + 0.4 * _pulseCtrl.value),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: _card, width: 1.5),
+                    boxShadow: [BoxShadow(color: _statusGreen.withOpacity(0.5), blurRadius: 6)])))),
+          if (liveCount > 0)
+            Positioned(left: -3, top: -4,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                decoration: BoxDecoration(color: _accentPurple, borderRadius: BorderRadius.circular(5)),
+                child: Text(liveCount > 999 ? '999+' : '$liveCount',
+                    style: const TextStyle(color: Colors.white, fontSize: 7, fontWeight: FontWeight.w900)))),
+        ]),
+        const SizedBox(height: 4),
+        Row(mainAxisSize: MainAxisSize.min, children: [
+          Text('Playback', style: GoogleFonts.rajdhani(color: _textSub, fontSize: 9, fontWeight: FontWeight.w700)),
+          if (isMoving) ...[const SizedBox(width: 2), Container(width: 4, height: 4, decoration: const BoxDecoration(color: _statusGreen, shape: BoxShape.circle))],
+        ]),
+      ]));
+  }
+
+  // ── Info cell helpers ─────────────────────────────────────────────────────
+  Widget _infoRow(Widget left, Widget right) => Row(children: [
+    Expanded(child: left),
+    Container(width: 1, height: 62,
+        decoration: BoxDecoration(gradient: LinearGradient(
+          begin: Alignment.topCenter, end: Alignment.bottomCenter,
+          colors: [Colors.transparent, _border, Colors.transparent]))),
+    Expanded(child: right),
+  ]);
+
+  Widget _infoCell(IconData icon, Color color, String label, String value,
+      String? badge, {bool warn = false}) =>
       Container(
-        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-        decoration: BoxDecoration(
-          color: color.withOpacity(0.12),
-          borderRadius: BorderRadius.circular(5)),
-        child: Text(badge,
-          style: TextStyle(
-            color: color, fontSize: 8,
-            fontWeight: FontWeight.w800, letterSpacing: 0.5)),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(children: [
+          AnimatedBuilder(animation: _pulseCtrl, builder: (_, __) => Container(
+            padding: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: color.withOpacity(warn ? 0.15 + 0.08 * _pulseCtrl.value : 0.18),
+              borderRadius: BorderRadius.circular(9),
+              boxShadow: warn ? [BoxShadow(color: color.withOpacity(0.22 + 0.15 * _pulseCtrl.value), blurRadius: 6)] : null),
+            child: Icon(icon, color: color, size: 14))),
+          const SizedBox(width: 9),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(label, style: TextStyle(color: _textSub, fontSize: 9, fontWeight: FontWeight.w700, letterSpacing: 0.3), maxLines: 1),
+            const SizedBox(height: 3),
+            Text(value, style: GoogleFonts.rajdhani(color: _isDark ? color : _textDark, fontSize: 13, fontWeight: FontWeight.w900),
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            if (badge != null) ...[
+              const SizedBox(height: 2),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(color: color.withOpacity(0.20), borderRadius: BorderRadius.circular(4)),
+                child: Text(badge, style: TextStyle(color: color, fontSize: 8, fontWeight: FontWeight.w900, letterSpacing: 0.5))),
+            ],
+          ])),
+        ]));
+
+  Widget _rowDiv() => Container(height: 1, color: _border);
+
+  Widget _actionBtn(IconData icon, Color color, String label, VoidCallback onTap) =>
+      GestureDetector(
+        onTap: onTap,
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Container(
+            width: 38, height: 38,
+            decoration: BoxDecoration(
+                color: color.withOpacity(0.18), shape: BoxShape.circle,
+                border: Border.all(color: color.withOpacity(0.40))),
+            child: Icon(icon, color: color, size: 17)),
+          const SizedBox(height: 4),
+          Text(label, style: GoogleFonts.rajdhani(color: _textSub, fontSize: 9, fontWeight: FontWeight.w800)),
+        ]));
+
+  Widget _actionBtnHighlight(IconData icon, Gradient gradient, Color iconColor,
+      String label, VoidCallback onTap, {String? badge}) =>
+      GestureDetector(
+        onTap: onTap,
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Stack(clipBehavior: Clip.none, children: [
+            Container(
+              width: 38, height: 38,
+              decoration: BoxDecoration(gradient: gradient, shape: BoxShape.circle,
+                  boxShadow: [BoxShadow(color: _geofenceColor.withOpacity(0.45), blurRadius: 10)]),
+              child: Icon(icon, color: iconColor, size: 18)),
+            if (badge != null)
+              Positioned(right: -4, top: -4,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                  decoration: BoxDecoration(
+                      gradient: const LinearGradient(colors: [_statusGreen, Color(0xff00b880)]),
+                      borderRadius: BorderRadius.circular(5)),
+                  child: Text(badge, style: const TextStyle(color: Colors.white, fontSize: 7, fontWeight: FontWeight.w900)))),
+          ]),
+          const SizedBox(height: 4),
+          Text(label, style: GoogleFonts.rajdhani(color: _textSub, fontSize: 9, fontWeight: FontWeight.w800)),
+        ]));
+
+  // ── GeofenceScreen ────────────────────────────────────────────────────────
+  void _openGeofenceScreen(VehicleModel v) {
+    final vehiclePos = _states[v.id]?.smoothPos ?? _kFallbackCenter;
+    Navigator.push(context, MaterialPageRoute(
+      fullscreenDialog: true,
+      builder: (_) => GeofenceScreen(
+        vehicleId:          v.id,
+        vehicleName:        v.displayName,
+        currentPosition:    vehiclePos,
+        initialMapCenter:   vehiclePos,
+        initialZoom:        15.0,
+        onGeofenceSaved: (GeofenceModel fence) {
+          _fleet?.addOrUpdateGeofence(fence);
+          _loadGeofences();
+        },
       ),
-    ]);
+    )).then((_) { if (mounted) { _loadGeofences(); setState(() {}); } });
   }
 
-  Widget _vDiv() => Container(
-    width: 1, height: 52,
-    margin: const EdgeInsets.symmetric(horizontal: 4),
-    decoration: const BoxDecoration(
-      gradient: LinearGradient(
-        begin: Alignment.topCenter, end: Alignment.bottomCenter,
-        colors: [Colors.transparent, Colors.white10, Colors.transparent],
-      ),
-    ),
-  );
-
-  // ── VEHICLE ACTIONS ───────────────────────────────────────────────────────────
   void _selectVehicle(VehicleModel v) {
     final prev = _activeId;
-    setState(() => _activeId = v.id);
-    if (prev != null) _invalidateMarker(prev);
-    _invalidateMarker(v.id);
-
-    final interp = _interpolators[v.id];
-    final s      = _states[v.id];
-    final LatLng? pos =
-        interp?.currentPos ??
-        (s != null &&
-            !_isInvalidCoord(s.position.latitude, s.position.longitude)
-          ? s.position
-          : (v.lat != null && v.lng != null &&
-              !_isInvalidCoord(v.lat!, v.lng!))
-            ? LatLng(v.lat!, v.lng!)
-            : null);
-
+    setState(() {
+      _activeId = v.id;
+      final s = _states[v.id];
+      if (s != null && s.gpsAccuracy > 0 && s.gpsAccuracy < 100) {
+        _updateAccuracyCircle(v.id, s.smoothPos, s.gpsAccuracy);
+      } else {
+        _accCircles = _accCircles.where((c) => !c.circleId.value.startsWith('acc_')).toSet();
+      }
+    });
+    if (prev != null) _markerCache.remove(prev);
+    _markerCache.remove(v.id);
+    _markersDirty = true; _markerSnap = null;
+    _rebuildPolylines(v.id, _states[v.id]?.isMoving ?? false);
+    final s   = _states[v.id];
+    LatLng? pos = _roadInterps[v.id]?.currentPos ?? s?.smoothPos;
+    if (pos == null) {
+      final rawLat = _parseDouble(v.lat);
+      final rawLng = _parseDouble(v.lng);
+      if (rawLat != null && rawLng != null) {
+        final corrected = _applyOffset(rawLat, rawLng);
+        _validators[v.id] ??= _CoordValidator();
+        pos = _validators[v.id]!.validate(corrected.latitude, corrected.longitude);
+      }
+    }
     if (pos != null) {
-      _mapController?.animateCamera(CameraUpdate.newCameraPosition(
-        CameraPosition(
-          target:  pos,
-          zoom:    16,
-          tilt:    45,
-          bearing: interp?.currentHeading ?? s?.heading ?? 0)));
+      _followCam = true;
+      _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+          CameraPosition(target: pos, zoom: 17.0, tilt: 55, bearing: s?.heading ?? 0)));
+      _updateLiveAddress(v.id, pos.latitude, pos.longitude);
     }
   }
 
   void _centerAll(List<VehicleModel> vehicles) {
-    final valid = <LatLng>[];
+    final pts = <LatLng>[];
     for (final v in vehicles) {
-      final interp = _interpolators[v.id];
-      final s      = _states[v.id];
-      final pos    = interp?.currentPos ??
-          (s != null &&
-              !_isInvalidCoord(s.position.latitude, s.position.longitude)
-            ? s.position
-            : (v.lat != null && v.lng != null &&
-                !_isInvalidCoord(v.lat!, v.lng!))
-              ? LatLng(v.lat!, v.lng!)
-              : null);
-      if (pos != null) valid.add(pos);
+      LatLng? p = _roadInterps[v.id]?.currentPos ?? _states[v.id]?.smoothPos;
+      if (p == null) {
+        final rawLat = _parseDouble(v.lat);
+        final rawLng = _parseDouble(v.lng);
+        if (rawLat != null && rawLng != null) {
+          final corrected = _applyOffset(rawLat, rawLng);
+          _validators[v.id] ??= _CoordValidator();
+          p = _validators[v.id]!.validate(corrected.latitude, corrected.longitude);
+        }
+      }
+      if (p != null) pts.add(p);
     }
-
-    if (valid.isEmpty) {
-      _mapController?.animateCamera(CameraUpdate.newCameraPosition(
-        const CameraPosition(target: _worldCenter, zoom: _worldZoom)));
+    if (pts.isEmpty) {
+      _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+          const CameraPosition(target: _kFallbackCenter, zoom: _kFallbackZoom)));
       return;
     }
-    if (valid.length == 1) {
-      _mapController?.animateCamera(CameraUpdate.newCameraPosition(
-        CameraPosition(target: valid.first, zoom: 15)));
+    if (pts.length == 1) {
+      _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(CameraPosition(target: pts.first, zoom: 15)));
       return;
     }
-
     double minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
-    for (final pos in valid) {
-      minLat = math.min(minLat, pos.latitude);
-      maxLat = math.max(maxLat, pos.latitude);
-      minLng = math.min(minLng, pos.longitude);
-      maxLng = math.max(maxLng, pos.longitude);
+    for (final p in pts) {
+      minLat = math.min(minLat, p.latitude);  maxLat = math.max(maxLat, p.latitude);
+      minLng = math.min(minLng, p.longitude); maxLng = math.max(maxLng, p.longitude);
     }
-    _mapController?.animateCamera(CameraUpdate.newLatLngBounds(
-      LatLngBounds(
-        southwest: LatLng(minLat - 0.05, minLng - 0.05),
-        northeast: LatLng(maxLat + 0.05, maxLng + 0.05),
-      ), 80,
-    ));
+    _mapCtrl?.animateCamera(CameraUpdate.newLatLngBounds(
+        LatLngBounds(
+            southwest: LatLng(minLat - 0.04, minLng - 0.04),
+            northeast: LatLng(maxLat + 0.04, maxLng + 0.04)), 80));
   }
 
-  void _applyPremiumDarkStyle(GoogleMapController c) {
-    c.setMapStyle('''[
-      {"elementType":"geometry","stylers":[{"color":"#080818"}]},
-      {"elementType":"labels.icon","stylers":[{"visibility":"off"}]},
-      {"elementType":"labels.text.fill","stylers":[{"color":"#6b8cba"}]},
-      {"elementType":"labels.text.stroke","stylers":[{"color":"#080818"}]},
-      {"featureType":"administrative","elementType":"geometry","stylers":[{"color":"#1a1a3a"},{"visibility":"simplified"}]},
-      {"featureType":"administrative.country","elementType":"labels.text.fill","stylers":[{"color":"#9ecaff"}]},
-      {"featureType":"administrative.province","elementType":"labels.text.fill","stylers":[{"color":"#748aab"}]},
-      {"featureType":"administrative.locality","elementType":"labels.text.fill","stylers":[{"color":"#9bb5d0"}]},
-      {"featureType":"landscape","elementType":"geometry","stylers":[{"color":"#0c0c20"}]},
-      {"featureType":"landscape.natural","elementType":"geometry","stylers":[{"color":"#0a0a1c"}]},
-      {"featureType":"poi","elementType":"geometry","stylers":[{"color":"#111128"}]},
-      {"featureType":"poi","elementType":"labels.text.fill","stylers":[{"color":"#4a6080"}]},
-      {"featureType":"poi.park","elementType":"geometry","stylers":[{"color":"#0a1a20"}]},
-      {"featureType":"poi.park","elementType":"labels.text.fill","stylers":[{"color":"#2a6040"}]},
-      {"featureType":"road","elementType":"geometry","stylers":[{"color":"#1a2550"}]},
-      {"featureType":"road","elementType":"geometry.stroke","stylers":[{"color":"#0f1830"}]},
-      {"featureType":"road","elementType":"labels.text.fill","stylers":[{"color":"#8098c0"}]},
-      {"featureType":"road.arterial","elementType":"geometry","stylers":[{"color":"#1e3060"}]},
-      {"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#1a4878"}]},
-      {"featureType":"road.highway","elementType":"geometry.stroke","stylers":[{"color":"#0e2a4a"}]},
-      {"featureType":"road.highway","elementType":"labels.text.fill","stylers":[{"color":"#60a8d8"}]},
-      {"featureType":"road.local","elementType":"labels.text.fill","stylers":[{"color":"#5070a0"}]},
-      {"featureType":"transit","elementType":"geometry","stylers":[{"color":"#12183a"}]},
-      {"featureType":"transit.station","elementType":"labels.text.fill","stylers":[{"color":"#4a6890"}]},
-      {"featureType":"water","elementType":"geometry","stylers":[{"color":"#060d1e"}]},
-      {"featureType":"water","elementType":"labels.text.fill","stylers":[{"color":"#2a4870"}]},
-      {"featureType":"water","elementType":"labels.text.stroke","stylers":[{"color":"#060d1e"}]}
-    ]''');
+  Future<void> _openMaps(double lat, double lng) async {
+    final uri = Uri.parse('https://www.google.com/maps/search/?api=1&query=$lat,$lng');
+    if (await canLaunchUrl(uri)) await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
-  // ── UTILS ─────────────────────────────────────────────────────────────────────
-  double _haversine(LatLng a, LatLng b) {
+  void _showSnack(String msg, {Duration? duration, Color? color}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content:         Text(msg, style: GoogleFonts.rajdhani(color: Colors.white, fontSize: 13)),
+      backgroundColor: color ?? _cardM,
+      duration:        duration ?? const Duration(seconds: 3)));
+  }
+
+  void _showCommandSheet(VehicleModel v) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: _card,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (_) {
+        final cmds = [
+          (Icons.lock_rounded,                 _statusRed,   'Cut Engine'),
+          (Icons.lock_open_rounded,            _statusGreen, 'Restore Engine'),
+          (Icons.notifications_active_rounded, _accentBlue,  'Sound Horn'),
+          (Icons.refresh_rounded,              _accentBlue,  'Reboot Device'),
+          (Icons.location_on_rounded,          _statusGreen, 'Request Location'),
+          (Icons.settings_rounded,             Colors.white, 'Device Settings'),
+        ];
+        return Container(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Container(width: 36, height: 3, margin: const EdgeInsets.only(bottom: 14),
+                decoration: BoxDecoration(color: _border, borderRadius: BorderRadius.circular(10))),
+            VehicleImageWidget(type: v.vehicleTypeKey, color: vehicleTypeColor(v.vehicleTypeKey), size: 56),
+            const SizedBox(height: 6),
+            Text(v.displayName, style: GoogleFonts.rajdhani(color: _textPrimary, fontSize: 14, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 10, runSpacing: 10,
+              children: cmds.map((c) => GestureDetector(
+                onTap: () { Navigator.pop(context); _showSnack('${c.$3} → ${v.displayName}'); _fleet?.sendCommand(v.id, c.$3); },
+                child: Container(
+                  width: 96, padding: const EdgeInsets.symmetric(vertical: 12),
+                  decoration: BoxDecoration(
+                      color: c.$2.withOpacity(0.15), borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: c.$2.withOpacity(0.40))),
+                  child: Column(children: [
+                    Icon(c.$1, color: c.$2, size: 22),
+                    const SizedBox(height: 6),
+                    Text(c.$3, textAlign: TextAlign.center, style: GoogleFonts.rajdhani(
+                        color: c.$2, fontSize: 10, fontWeight: FontWeight.w800)),
+                  ])))).toList()),
+          ]));
+      });
+  }
+
+  // ── Utilities ─────────────────────────────────────────────────────────────
+  double _haversineKm(LatLng a, LatLng b) {
     const r  = 6371.0;
-    final dLat = _deg2rad(b.latitude  - a.latitude);
-    final dLng = _deg2rad(b.longitude - a.longitude);
-    final sl   = math.sin(dLat / 2);
-    final sg   = math.sin(dLng / 2);
-    final h    = sl * sl +
-      math.cos(_deg2rad(a.latitude)) *
-      math.cos(_deg2rad(b.latitude)) * sg * sg;
-    return 2 * r * math.asin(math.sqrt(h));
+    final dL = (b.latitude  - a.latitude)  * math.pi / 180;
+    final dG = (b.longitude - a.longitude) * math.pi / 180;
+    final s  = math.sin(dL / 2);
+    final t  = math.sin(dG / 2);
+    return 2 * r * math.asin(math.sqrt(
+        s * s + math.cos(a.latitude * math.pi / 180) *
+            math.cos(b.latitude * math.pi / 180) * t * t));
   }
 
-  double _deg2rad(double d) => d * math.pi / 180;
-
-  String _headingLabel(double deg) {
-    const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
-    return dirs[((deg % 360) / 45).floor() % 8];
+  String _compassLabel(double deg) {
+    const d = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+    return d[((deg % 360) / 45).floor() % 8];
   }
 
   String _timeAgo(DateTime dt) {
@@ -1795,24 +3558,26 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
     if (d.inSeconds < 10) return 'just now';
     if (d.inSeconds < 60) return '${d.inSeconds}s ago';
     if (d.inMinutes < 60) return '${d.inMinutes}m ago';
-    return '${d.inHours}h ago';
+    if (d.inHours   < 24) return '${d.inHours}h ago';
+    return '${d.inDays}d ago';
   }
 
-  String _fmtDur(Duration d) {
-    final h = d.inHours;
-    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return h > 0 ? '${h}h ${m}m' : '${m}m ${s}s';
+  String _fmtParked(Duration d) {
+    if (d.inDays  >= 1) return '${d.inDays}d ${d.inHours.remainder(24)}h';
+    if (d.inHours >= 1) return '${d.inHours}h ${d.inMinutes.remainder(60)}m';
+    return '${d.inMinutes}m';
   }
 
-  // ── DISPOSE ───────────────────────────────────────────────────────────────────
   @override
   void dispose() {
     _ticker?.dispose();
-    _driveTimer?.cancel();
-    _cameraTimer?.cancel();
+    _engineTimer?.cancel();
+    _camTimer?.cancel();
+    _glowTimer?.cancel();
+    _wanwayDataTimer?.cancel();
+    _clockTimer?.cancel();
     _pulseCtrl.dispose();
-    _shimmerCtrl.dispose();
+    _glowCtrl.dispose();
     _driveTick.dispose();
     _fleet?.setVehicleMovementHandler(null);
     super.dispose();

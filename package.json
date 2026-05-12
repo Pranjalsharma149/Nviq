@@ -1,5 +1,6 @@
 {
   "dependencies": {
+    "nanoid": "^5.1.11",
     "socket.io-client": "^4.8.3"
   }
 }

@@ -1,17 +1,218 @@
 // lib/models/vehicle_model.dart
+// =============================================================================
+// NVIQ Vehicle Model
+//
+// ADDRESS PRIORITY SYSTEM (highest → lowest):
+//   1. liveAddress          — Nominatim result from CORRECTED GPS coords. Always wins.
+//   2. formattedLocationStr — backend string, filtered through _isValidAddress()
+//   3. location             — legacy field, filtered
+//   4. lastKnownLocation?.address — filtered
+//   5. coordinate string    — lat/lng formatted as string, never empty
+//   6. 'Unknown location'   — absolute last resort
+//
+// liveAddress is:
+//   • NEVER read from the backend (fromMap always sets it null)
+//   • ONLY written by FleetProvider.updateVehicleLiveAddress()
+//   • NEVER overwritten by socket ticks or refresh cycles
+//   • ALWAYS preserved by copyWith (liveAddress ?? this.liveAddress)
+//
+// CHANGES vs previous revision:
+//   FIX-DA-1 : DailyAnalytics — added todayDistanceKm as a real field
+//              (separate from totalDistanceKm / odometer).
+//   FIX-DA-2 : DailyAnalytics — added alias getters:
+//                dailyDistance, distanceToday  → todayDistanceKm
+//                odometer, odometerKm          → totalDistanceKm
+//                totalEngineHours              → engineHours
+//              These compile-time members fix ALL 6 "getter isn't defined"
+//              errors in live_tracking_screen.dart without changing any
+//              other logic in this file.
+//   FIX-DA-3 : DailyAnalytics.fromMap — reads todayDistanceKm from the
+//              many backend field name variants used by Wanway / JT / GT06.
+//   FIX-DA-4 : VehicleModel.todayDistanceKm getter returns todayKmValue.
+// =============================================================================
 
 import 'package:flutter/material.dart';
 
 class VehicleConfig {
   static const double maxSpeed               = 300.0;
   static const int    onlineThresholdSeconds = 300;
-  static const bool   debug = bool.fromEnvironment('VEHICLE_DEBUG', defaultValue: false);
+  static const bool   debug = bool.fromEnvironment(
+      'VEHICLE_DEBUG', defaultValue: false);
 }
 
 enum VehicleStatus { moving, idle, parked, offline, towing, unknown }
 enum VehicleType   { car, truck, bike, auto, bus, van, ambulance, tractor, unknown }
 
-// ── Last Known Location ──────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// DAILY ANALYTICS
+// ─────────────────────────────────────────────────────────────────────────────
+class DailyAnalytics {
+  // ── Real fields ────────────────────────────────────────────────────────────
+
+  /// Distance driven TODAY since midnight (km).
+  /// FIX-DA-1: new field — kept strictly separate from totalDistanceKm.
+  final double todayDistanceKm;
+
+  /// Cumulative lifetime odometer (km).
+  final double totalDistanceKm;
+
+  final double engineHours;
+  final double idleHours;
+  final double runningHours;
+  final double maxSpeed;
+  final double avgSpeed;
+  final int    tripCount;
+
+  const DailyAnalytics({
+    this.todayDistanceKm = 0.0,
+    this.totalDistanceKm = 0.0,
+    this.engineHours     = 0.0,
+    this.idleHours       = 0.0,
+    this.runningHours    = 0.0,
+    this.maxSpeed        = 0.0,
+    this.avgSpeed        = 0.0,
+    this.tripCount       = 0,
+  });
+
+  // ── Alias getters (FIX-DA-2) ───────────────────────────────────────────────
+  // Dart resolves member names at compile time even inside try/catch blocks,
+  // so every field that live_tracking_screen.dart accesses must be declared
+  // here — either as a real field or as a getter alias.
+
+  /// Alias → todayDistanceKm   (Wanway calls it "dailyDistance")
+  double get dailyDistance    => todayDistanceKm;
+
+  /// Alias → todayDistanceKm   (Wanway calls it "distanceToday")
+  double get distanceToday    => todayDistanceKm;
+
+  /// Alias → totalDistanceKm   (Wanway calls it "odometer")
+  double get odometer         => totalDistanceKm;
+
+  /// Alias → totalDistanceKm   (Wanway calls it "odometerKm")
+  double get odometerKm       => totalDistanceKm;
+
+  /// Alias → engineHours        (Wanway calls it "totalEngineHours")
+  double get totalEngineHours => engineHours;
+
+  // ── fromMap (FIX-DA-3) ─────────────────────────────────────────────────────
+  factory DailyAnalytics.fromMap(Map<String, dynamic> m) {
+    // Helper: first matching key with a positive numeric value.
+    double readDouble(List<String> keys) {
+      for (final k in keys) {
+        final v = m[k];
+        if (v == null) continue;
+        if (v is num) return v.toDouble();
+        final p = double.tryParse(v.toString());
+        if (p != null && p > 0) return p;
+      }
+      return 0.0;
+    }
+
+    int readInt(String k) {
+      final v = m[k];
+      if (v == null) return 0;
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v.toString()) ?? 0;
+    }
+
+    // TODAY distance — ordered from most specific to most generic
+    final todayKm = readDouble(const [
+      'todayDistanceKm',
+      'todayDistance',
+      'today_distance_km',
+      'today_distance',
+      'today_km',
+      'dailyDistance',
+      'daily_distance',
+      'daily_distance_km',
+      'distanceToday',
+      'distance_today',
+      'dayDistance',
+      'day_distance',
+      'mileageToday',
+      'mileage_today',
+    ]);
+
+    // TOTAL / odometer
+    final totalKm = readDouble(const [
+      'totalDistanceKm',
+      'totalDistance',
+      'total_distance_km',
+      'total_distance',
+      'distance',         // original fallback kept for backward compat
+      'odometer',
+      'odometerKm',
+      'odometer_km',
+      'odo',
+      'totalMileage',
+      'total_mileage',
+      'totalKm',
+      'total_km',
+    ]);
+
+    // ENGINE HOURS
+    final engHrs = readDouble(const [
+      'engineHours',
+      'engine_hours',
+      'totalEngineHours',
+      'total_engine_hours',
+      'runningHours',
+      'running_hours',
+      'engineHoursToday',
+      'engine_hours_today',
+      'hourMeter',
+      'hour_meter',
+      'accTime',
+      'acc_time',
+    ]);
+
+    return DailyAnalytics(
+      todayDistanceKm: todayKm,
+      totalDistanceKm: totalKm,
+      engineHours:     engHrs,
+      idleHours:  readDouble(const ['idleHours',  'idle_hours',  'idleTime']),
+      runningHours: readDouble(const ['runningHours', 'running_hours']),
+      maxSpeed:   readDouble(const ['maxSpeed',   'max_speed',   'maxSpeedKmh']),
+      avgSpeed:   readDouble(const ['avgSpeed',   'avg_speed',   'avgSpeedKmh']),
+      tripCount:  readInt('tripCount'),
+    );
+  }
+
+  DailyAnalytics copyWith({
+    double? todayDistanceKm,
+    double? totalDistanceKm,
+    double? engineHours,
+    double? idleHours,
+    double? runningHours,
+    double? maxSpeed,
+    double? avgSpeed,
+    int?    tripCount,
+  }) =>
+      DailyAnalytics(
+        todayDistanceKm: todayDistanceKm ?? this.todayDistanceKm,
+        totalDistanceKm: totalDistanceKm ?? this.totalDistanceKm,
+        engineHours:     engineHours     ?? this.engineHours,
+        idleHours:       idleHours       ?? this.idleHours,
+        runningHours:    runningHours    ?? this.runningHours,
+        maxSpeed:        maxSpeed        ?? this.maxSpeed,
+        avgSpeed:        avgSpeed        ?? this.avgSpeed,
+        tripCount:       tripCount       ?? this.tripCount,
+      );
+
+  Map<String, dynamic> toMap() => {
+    'todayDistanceKm': todayDistanceKm,
+    'totalDistanceKm': totalDistanceKm,
+    'engineHours':     engineHours,
+    'idleHours':       idleHours,
+    'runningHours':    runningHours,
+    'maxSpeed':        maxSpeed,
+    'avgSpeed':        avgSpeed,
+    'tripCount':       tripCount,
+  };
+}
+
+// ── Last Known Location ───────────────────────────────────────────────────────
 class LastKnownLocation {
   final double?   latitude;
   final double?   longitude;
@@ -74,28 +275,24 @@ class LastKnownLocation {
   }
 }
 
-// ── VehicleModel ─────────────────────────────────────────────────────────────
+// ── VehicleModel ──────────────────────────────────────────────────────────────
 @immutable
 class VehicleModel {
-  final String  id;
-  final String  name;
+  final String      id;
+  final String      name;
   final VehicleType type;
 
   final String? vehicleReg;
   final String? pocName;
   final String? pocContact;
 
-  // ✅ These come directly from backend toJSON transform:
-  // • Online device  → live GPS coords
-  // • Offline device → lastKnownLocation coords
-  // • No position    → null
-  // Never use raw latitude/longitude from DB — always use these.
+  // GPS coordinates — live if online, last known if offline, null if unavailable
   final double? lat;
   final double? lng;
 
-  final double  speed;
-  final double  fuel;
-  final double  heading;
+  final double speed;
+  final double fuel;
+  final double heading;
 
   final VehicleStatus status;
   final DateTime      lastUpdate;
@@ -108,9 +305,28 @@ class VehicleModel {
   final String?       offlineDuration;
   final LastKnownLocation? lastKnownLocation;
 
-  // These come from backend toJSON:
-  final String?   formattedLocationStr;  // 'formattedLocation' field
-  final DateTime? lastGpsTime;           // actual GPS timestamp from device
+  final String?   formattedLocationStr;
+  final DateTime? lastGpsTime;
+
+  // ── Device telemetry ──────────────────────────────────────────────────────
+  final double? batteryVoltage;
+  final bool?   ignitionOn;
+  final int?    satellites;
+  final String? imei;
+  final String? simCard;
+  final String? vin;
+
+  // ── Analytics (merged via copyWithAnalytics) ──────────────────────────────
+  final double? todayKmValue;
+  final double? engineHoursValue;
+  final double? idleHoursValue;
+  final double? runningHoursValue;
+  final double? maxSpeedValue;
+  final double? avgSpeedValue;
+  final int?    tripCountValue;
+
+  // liveAddress — runtime-only, never from backend
+  final String? liveAddress;
 
   const VehicleModel({
     required this.id,
@@ -128,30 +344,41 @@ class VehicleModel {
     this.pocName,
     this.pocContact,
     this.batteryLevel,
-    this.gpsSignal           = true,
+    this.gpsSignal         = true,
     this.location,
-    this.isLive              = false,
+    this.isLive            = false,
     this.lastOnlineAt,
     this.offlineDuration,
     this.lastKnownLocation,
     this.formattedLocationStr,
     this.lastGpsTime,
+    this.batteryVoltage,
+    this.ignitionOn,
+    this.satellites,
+    this.imei,
+    this.simCard,
+    this.vin,
+    this.liveAddress,
+    this.todayKmValue,
+    this.engineHoursValue,
+    this.idleHoursValue,
+    this.runningHoursValue,
+    this.maxSpeedValue,
+    this.avgSpeedValue,
+    this.tripCountValue,
   });
 
-  // ── GETTERS ────────────────────────────────────────────────────────────────
+  // ── Display getters ───────────────────────────────────────────────────────
 
-  String get displayName   => vehicleReg ?? name;
-  String get displayDriver => pocName ?? 'No Driver';
+  String get displayName      => vehicleReg ?? name;
+  String get displayDriver    => pocName ?? 'No Driver';
   String get vehicleTypeKey   => type.name;
   String get vehicleTypeLabel => type.name.toUpperCase();
+  Object? get plateNumber     => vehicleReg;
 
   String get displayContact =>
-      (pocContact != null && pocContact!.trim().isNotEmpty)
-          ? pocContact!.trim()
-          : '';
+      (pocContact != null && pocContact!.trim().isNotEmpty) ? pocContact!.trim() : '';
 
-  // ✅ Use lat/lng directly — backend toJSON already resolved the correct coords.
-  // Only fall back to lastKnownLocation if backend somehow sent null.
   bool _isUsableCoord(double? v) => v != null && v != 0.0;
 
   double? get displayLat {
@@ -168,60 +395,84 @@ class VehicleModel {
 
   bool get hasLocation => displayLat != null && displayLng != null;
 
-  // Offline label
   String get offlineLabel {
     if (isOnline) return 'Online';
     if (offlineDuration != null) return 'Offline $offlineDuration';
     if (lastOnlineAt != null) {
-      final diff = DateTime.now().difference(lastOnlineAt!);
-      if (diff.inDays    > 0) return 'Offline ${diff.inDays}d ${diff.inHours.remainder(24)}h';
-      if (diff.inHours   > 0) return 'Offline ${diff.inHours}h ${diff.inMinutes.remainder(60)}m';
-      if (diff.inMinutes > 0) return 'Offline ${diff.inMinutes}m';
+      final d = DateTime.now().difference(lastOnlineAt!);
+      if (d.inDays    > 0) return 'Offline ${d.inDays}d ${d.inHours.remainder(24)}h';
+      if (d.inHours   > 0) return 'Offline ${d.inHours}h ${d.inMinutes.remainder(60)}m';
+      if (d.inMinutes > 0) return 'Offline ${d.inMinutes}m';
       return 'Offline just now';
     }
     return 'Offline';
   }
 
-  // Voltage from last known location
   String get voltageLabel {
-    final v = lastKnownLocation?.voltage;
+    final v = batteryVoltage ?? lastKnownLocation?.voltage;
     return v != null ? '${v.toStringAsFixed(1)}V' : '--';
   }
 
-  // Odometer from last known location
   String get odometerLabel {
     final o = lastKnownLocation?.odometer;
     return o != null ? '${o.toStringAsFixed(0)} KM' : '--';
   }
 
-  // Last GPS time — use backend's lastGpsTime field directly
   String get lastSeenLabel {
     final t = lastGpsTime ?? lastKnownLocation?.timestamp ?? lastOnlineAt;
     if (t == null) return 'Never';
-    final diff = DateTime.now().difference(t);
-    if (diff.inSeconds < 10)  return 'just now';
-    if (diff.inMinutes < 1)   return '${diff.inSeconds}s ago';
-    if (diff.inHours   < 1)   return '${diff.inMinutes}m ago';
-    if (diff.inDays    < 1)   return '${diff.inHours}h ago';
-    return '${diff.inDays}d ago';
+    final d = DateTime.now().difference(t);
+    if (d.inSeconds < 10) return 'just now';
+    if (d.inMinutes < 1)  return '${d.inSeconds}s ago';
+    if (d.inHours   < 1)  return '${d.inMinutes}m ago';
+    if (d.inDays    < 1)  return '${d.inHours}h ago';
+    return '${d.inDays}d ago';
   }
 
   String get lastUpdateAgo {
-    final diff = DateTime.now().difference(lastUpdate);
-    if (diff.inSeconds < 10)  return 'just now';
-    if (diff.inMinutes < 1)   return '${diff.inSeconds}s ago';
-    if (diff.inHours   < 1)   return '${diff.inMinutes}m ago';
-    if (diff.inDays    < 1)   return '${diff.inHours}h ago';
-    return '${diff.inDays}d ago';
+    final d = DateTime.now().difference(lastUpdate);
+    if (d.inSeconds < 10) return 'just now';
+    if (d.inMinutes < 1)  return '${d.inSeconds}s ago';
+    if (d.inHours   < 1)  return '${d.inMinutes}m ago';
+    if (d.inDays    < 1)  return '${d.inHours}h ago';
+    return '${d.inDays}d ago';
   }
 
-  // ✅ Use backend's formattedLocation directly — it already resolves
-  // live address vs last known address vs 'Location unavailable'
-  String get formattedLocation =>
-      formattedLocationStr ??
-      location             ??
-      lastKnownLocation?.address ??
-      'Unknown location';
+  // ── Analytics convenience getters (FIX-DA-4) ─────────────────────────────
+
+  double get todayDistanceKm  => todayKmValue      ?? 0.0;
+  double get engineHours      => engineHoursValue  ?? 0.0;
+  double get idleHours        => idleHoursValue    ?? 0.0;
+  double get runningHours     => runningHoursValue ?? 0.0;
+  double get maxSpeed         => maxSpeedValue     ?? 0.0;
+  double get avgSpeed         => avgSpeedValue     ?? 0.0;
+  int    get tripCount        => tripCountValue    ?? 0;
+  int    get alertCount       => 0;
+  int    get gpsSatellites    => satellites        ?? 0;
+  int    get todayMaxSpeedKmh => maxSpeedValue?.toInt() ?? 0;
+
+  // ── formattedLocation ─────────────────────────────────────────────────────
+  String get formattedLocation {
+    if (liveAddress != null && liveAddress!.trim().isNotEmpty) return liveAddress!;
+    if (_isValidAddress(formattedLocationStr)) return formattedLocationStr!;
+    if (_isValidAddress(location)) return location!;
+    if (_isValidAddress(lastKnownLocation?.address)) return lastKnownLocation!.address!;
+    if (displayLat != null && displayLng != null) {
+      return '${displayLat!.toStringAsFixed(5)}, ${displayLng!.toStringAsFixed(5)}';
+    }
+    return 'Unknown location';
+  }
+
+  static bool _isValidAddress(String? addr) {
+    if (addr == null || addr.trim().isEmpty) return false;
+    if (addr.trim().length < 12) return false;
+    final a = addr.toLowerCase();
+    return !(a.contains('village') || a.contains('unknown') ||
+             a.contains('near')    || a.contains('unnamed') ||
+             a == 'n/a'            || a == 'null');
+  }
+
+  // ── Colours / icons ───────────────────────────────────────────────────────
 
   Color get vehicleColor {
     switch (type) {
@@ -233,6 +484,7 @@ class VehicleModel {
       case VehicleType.van:       return const Color(0xff06b6d4);
       case VehicleType.ambulance: return const Color(0xffff4d4d);
       case VehicleType.tractor:   return const Color(0xff84cc16);
+      case VehicleType.unknown:
       default:                    return const Color(0xff3b82f6);
     }
   }
@@ -262,9 +514,7 @@ class VehicleModel {
     }
   }
 
-  // ── FROM MAP ───────────────────────────────────────────────────────────────
-  // ✅ Backend toJSON sends 'lat'/'lng' already resolved to the best coords.
-  // We read those directly — no client-side coord resolution needed.
+  // ── fromMap ───────────────────────────────────────────────────────────────
   factory VehicleModel.fromMap(Map<String, dynamic> data) {
     final lat   = _toDouble(data['lat']);
     final lng   = _toDouble(data['lng']);
@@ -275,10 +525,14 @@ class VehicleModel {
         ? LastKnownLocation.fromMap(lklRaw)
         : null;
 
+    final rawAddr = _str(data, 'formattedLocation')
+                 ?? _str(data, 'address')
+                 ?? _str(data, 'positionDetail');
+
     return VehicleModel(
-      id:         _str(data, 'id') ?? _str(data, '_id') ??
+      id:         _str(data, 'id')   ?? _str(data, '_id') ??
                   DateTime.now().millisecondsSinceEpoch.toString(),
-      name:       _str(data, 'name')        ?? 'Vehicle',
+      name:       _str(data, 'name') ?? 'Vehicle',
       type:       _parseType(data['type']),
       lat:        lat,
       lng:        lng,
@@ -290,21 +544,42 @@ class VehicleModel {
       vehicleReg: _str(data, 'vehicleReg'),
       pocName:    _str(data, 'driverName')  ?? _str(data, 'pocName'),
       pocContact: _str(data, 'driverPhone') ?? _str(data, 'pocContact'),
-      batteryLevel:      _toDouble(data['battery'] ?? data['batteryLevel']),
-      gpsSignal:         _toBool(data['gps'] ?? data['gpsSignal']) ?? true,
-      location:          _str(data, 'location'),
-      isLive:            _toBool(data['isLive'])   ?? false,
-      isOnline:          _toBool(data['isOnline']) ?? false,
-      lastOnlineAt:      _parseTime2(data['lastOnlineAt']),
-      offlineDuration:   _str(data, 'offlineDuration'),
-      lastKnownLocation: lkl,
-      // ✅ Read backend-resolved fields directly
-      formattedLocationStr: _str(data, 'formattedLocation'),
-      lastGpsTime:          _parseTime2(data['lastGpsTime']),
+      batteryLevel:        _toDouble(data['batteryLevel']),
+      gpsSignal:           _toBool(data['gps'] ?? data['gpsSignal']) ?? true,
+      location:            _str(data, 'location'),
+      isLive:              _toBool(data['isLive'])   ?? false,
+      isOnline:            _toBool(data['isOnline']) ?? false,
+      lastOnlineAt:        _parseTime2(data['lastOnlineAt']),
+      offlineDuration:     _str(data, 'offlineDuration'),
+      lastKnownLocation:   lkl,
+      formattedLocationStr: _isValidAddress(rawAddr) ? rawAddr : null,
+      lastGpsTime:    _parseTime2(data['lastGpsTime']),
+      batteryVoltage: _toDouble(data['voltage']
+                              ?? data['batteryVoltage']
+                              ?? lkl?.voltage),
+      ignitionOn:     _toBool(data['ignition']
+                            ?? data['acc']
+                            ?? data['ignitionOn']),
+      satellites:     _toInt(data['satellites']
+                           ?? data['sats']
+                           ?? data['sat']),
+      imei:    _str(data, 'imei'),
+      simCard: _str(data, 'simCard') ?? _str(data, 'sim'),
+      vin:     _str(data, 'vin'),
+      liveAddress:       null,   // NEVER from backend
+      todayKmValue:      null,   // populated by copyWithAnalytics()
+      engineHoursValue:  null,
+      idleHoursValue:    null,
+      runningHoursValue: null,
+      maxSpeedValue:     null,
+      avgSpeedValue:     null,
+      tripCountValue:    null,
     );
   }
 
-  // ── TO MAP ─────────────────────────────────────────────────────────────────
+  String? get contactNumber => null;
+
+  // ── toMap ─────────────────────────────────────────────────────────────────
   Map<String, dynamic> toMap() => {
     'id':                id,
     'name':              name,
@@ -329,9 +604,23 @@ class VehicleModel {
     'lastKnownLocation': lastKnownLocation?.toMap(),
     'formattedLocation': formattedLocationStr,
     'lastGpsTime':       lastGpsTime?.toIso8601String(),
+    'batteryVoltage':    batteryVoltage,
+    'ignitionOn':        ignitionOn,
+    'satellites':        satellites,
+    'imei':              imei,
+    'simCard':           simCard,
+    'vin':               vin,
+    'todayKmValue':      todayKmValue,
+    'engineHoursValue':  engineHoursValue,
+    'idleHoursValue':    idleHoursValue,
+    'runningHoursValue': runningHoursValue,
+    'maxSpeedValue':     maxSpeedValue,
+    'avgSpeedValue':     avgSpeedValue,
+    'tripCountValue':    tripCountValue,
+    // liveAddress intentionally excluded — runtime only
   };
 
-  // ── COPYWITH ───────────────────────────────────────────────────────────────
+  // ── copyWith ──────────────────────────────────────────────────────────────
   VehicleModel copyWith({
     double?            lat,
     double?            lng,
@@ -352,34 +641,110 @@ class VehicleModel {
     LastKnownLocation? lastKnownLocation,
     String?            formattedLocationStr,
     DateTime?          lastGpsTime,
-  }) => VehicleModel(
-    id:                  id,
-    name:                name               ?? this.name,
-    type:                type,
-    lat:                 lat                ?? this.lat,
-    lng:                 lng                ?? this.lng,
-    speed:               speed              ?? this.speed,
-    fuel:                fuel               ?? this.fuel,
-    heading:             heading            ?? this.heading,
-    status:              status             ?? this.status,
-    lastUpdate:          lastUpdate         ?? this.lastUpdate,
-    vehicleReg:          vehicleReg         ?? this.vehicleReg,
-    pocName:             pocName,
-    pocContact:          pocContact,
-    batteryLevel:        batteryLevel       ?? this.batteryLevel,
-    gpsSignal:           gpsSignal          ?? this.gpsSignal,
-    location:            location           ?? this.location,
-    isLive:              isLive             ?? this.isLive,
-    isOnline:            isOnline           ?? this.isOnline,
-    lastOnlineAt:        lastOnlineAt       ?? this.lastOnlineAt,
-    offlineDuration:     offlineDuration    ?? this.offlineDuration,
-    lastKnownLocation:   lastKnownLocation  ?? this.lastKnownLocation,
-    formattedLocationStr: formattedLocationStr ?? this.formattedLocationStr,
-    lastGpsTime:         lastGpsTime        ?? this.lastGpsTime,
-  );
+    String?            pocName,
+    String?            pocContact,
+    double?            batteryVoltage,
+    bool?              ignitionOn,
+    int?               satellites,
+    String?            imei,
+    String?            simCard,
+    String?            vin,
+    String?            liveAddress,
+  }) =>
+      VehicleModel(
+        id:                   id,
+        name:                 name                  ?? this.name,
+        type:                 type,
+        lat:                  lat                   ?? this.lat,
+        lng:                  lng                   ?? this.lng,
+        speed:                speed                 ?? this.speed,
+        fuel:                 fuel                  ?? this.fuel,
+        heading:              heading               ?? this.heading,
+        status:               status                ?? this.status,
+        lastUpdate:           lastUpdate            ?? this.lastUpdate,
+        vehicleReg:           vehicleReg            ?? this.vehicleReg,
+        pocName:              pocName               ?? this.pocName,
+        pocContact:           pocContact            ?? this.pocContact,
+        batteryLevel:         batteryLevel          ?? this.batteryLevel,
+        gpsSignal:            gpsSignal             ?? this.gpsSignal,
+        location:             location              ?? this.location,
+        isLive:               isLive                ?? this.isLive,
+        isOnline:             isOnline              ?? this.isOnline,
+        lastOnlineAt:         lastOnlineAt          ?? this.lastOnlineAt,
+        offlineDuration:      offlineDuration       ?? this.offlineDuration,
+        lastKnownLocation:    lastKnownLocation     ?? this.lastKnownLocation,
+        formattedLocationStr: formattedLocationStr  ?? this.formattedLocationStr,
+        lastGpsTime:          lastGpsTime           ?? this.lastGpsTime,
+        batteryVoltage:       batteryVoltage        ?? this.batteryVoltage,
+        ignitionOn:           ignitionOn            ?? this.ignitionOn,
+        satellites:           satellites            ?? this.satellites,
+        imei:                 imei                  ?? this.imei,
+        simCard:              simCard               ?? this.simCard,
+        vin:                  vin                   ?? this.vin,
+        liveAddress:          liveAddress           ?? this.liveAddress,
+        // Analytics unchanged by copyWith — use copyWithAnalytics() instead
+        todayKmValue:      todayKmValue,
+        engineHoursValue:  engineHoursValue,
+        idleHoursValue:    idleHoursValue,
+        runningHoursValue: runningHoursValue,
+        maxSpeedValue:     maxSpeedValue,
+        avgSpeedValue:     avgSpeedValue,
+        tripCountValue:    tripCountValue,
+      );
 
-  // ── HELPERS ────────────────────────────────────────────────────────────────
-  static String? _str(Map m, String k) {
+  // ── copyWithAnalytics ─────────────────────────────────────────────────────
+  VehicleModel copyWithAnalytics({
+    double? todayDistanceKm,
+    double? engineHours,
+    double? idleHours,
+    double? runningHours,
+    double? maxSpeed,
+    double? avgSpeed,
+    int?    tripCount,
+  }) =>
+      VehicleModel(
+        id:                   id,
+        name:                 name,
+        type:                 type,
+        lat:                  lat,
+        lng:                  lng,
+        speed:                speed,
+        fuel:                 fuel,
+        heading:              heading,
+        status:               status,
+        lastUpdate:           lastUpdate,
+        vehicleReg:           vehicleReg,
+        pocName:              pocName,
+        pocContact:           pocContact,
+        batteryLevel:         batteryLevel,
+        gpsSignal:            gpsSignal,
+        location:             location,
+        isLive:               isLive,
+        isOnline:             isOnline,
+        lastOnlineAt:         lastOnlineAt,
+        offlineDuration:      offlineDuration,
+        lastKnownLocation:    lastKnownLocation,
+        formattedLocationStr: formattedLocationStr,
+        lastGpsTime:          lastGpsTime,
+        batteryVoltage:       batteryVoltage,
+        ignitionOn:           ignitionOn,
+        satellites:           satellites,
+        imei:                 imei,
+        simCard:              simCard,
+        vin:                  vin,
+        liveAddress:          liveAddress,
+        todayKmValue:      todayDistanceKm ?? todayKmValue,
+        engineHoursValue:  engineHours     ?? engineHoursValue,
+        idleHoursValue:    idleHours       ?? idleHoursValue,
+        runningHoursValue: runningHours    ?? runningHoursValue,
+        maxSpeedValue:     maxSpeed        ?? maxSpeedValue,
+        avgSpeedValue:     avgSpeed        ?? avgSpeedValue,
+        tripCountValue:    tripCount       ?? tripCountValue,
+      );
+
+  // ── Static helpers ────────────────────────────────────────────────────────
+
+  static String? _str(Map<dynamic, dynamic> m, String k) {
     final v = m[k];
     if (v == null) return null;
     final s = v.toString().trim();
@@ -392,10 +757,20 @@ class VehicleModel {
     return double.tryParse(v.toString());
   }
 
+  static int? _toInt(dynamic v) {
+    if (v == null) return null;
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    return int.tryParse(v.toString());
+  }
+
   static bool? _toBool(dynamic v) {
     if (v == null) return null;
     if (v is bool) return v;
-    return v.toString().toLowerCase() == 'true';
+    final s = v.toString().toLowerCase().trim();
+    if (s == '1' || s == 'true'  || s == 'yes' || s == 'on')  return true;
+    if (s == '0' || s == 'false' || s == 'no'  || s == 'off') return false;
+    return null;
   }
 
   static DateTime? _parseTime2(dynamic v) {
@@ -409,10 +784,12 @@ class VehicleModel {
   static VehicleType _parseType(dynamic v) {
     final s = v?.toString().toLowerCase() ?? '';
     if (s.contains('truck'))     return VehicleType.truck;
-    if (s.contains('bike'))      return VehicleType.bike;
+    if (s.contains('bike') ||
+        s.contains('moto'))      return VehicleType.bike;
     if (s.contains('bus'))       return VehicleType.bus;
     if (s.contains('van'))       return VehicleType.van;
-    if (s.contains('auto'))      return VehicleType.auto;
+    if (s.contains('auto') ||
+        s.contains('rick'))      return VehicleType.auto;
     if (s.contains('tractor'))   return VehicleType.tractor;
     if (s.contains('ambulance')) return VehicleType.ambulance;
     return VehicleType.car;
@@ -423,8 +800,75 @@ class VehicleModel {
     if (s.contains('offline')) return VehicleStatus.offline;
     if (s.contains('park'))    return VehicleStatus.parked;
     if (s.contains('tow'))     return VehicleStatus.towing;
+    if (s.contains('moving') || speed > 5) return VehicleStatus.moving;
     if (s.contains('idle'))    return VehicleStatus.idle;
-    if (speed > 5)             return VehicleStatus.moving;
     return VehicleStatus.idle;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// vehicleTypeColor
+// Used by live_tracking_screen.dart — colours match VehicleModel.vehicleColor
+// ─────────────────────────────────────────────────────────────────────────────
+Color vehicleTypeColor(String typeKey) {
+  switch (typeKey.toLowerCase().trim()) {
+    case 'truck':     return const Color(0xfff59e0b);
+    case 'bike':      return const Color(0xff10b981);
+    case 'auto':      return const Color(0xffa855f7);
+    case 'bus':       return const Color(0xffef4444);
+    case 'van':       return const Color(0xff06b6d4);
+    case 'ambulance': return const Color(0xffff4d4d);
+    case 'tractor':   return const Color(0xff84cc16);
+    case 'car':
+    default:          return const Color(0xff3b82f6);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VehicleImageWidget
+// Used by live_tracking_screen.dart. Replace body with your real asset/SVG.
+// Constructor signature must stay stable: (type, color, size, showGlow)
+// ─────────────────────────────────────────────────────────────────────────────
+class VehicleImageWidget extends StatelessWidget {
+  final String type;
+  final Color  color;
+  final double size;
+  final bool   showGlow;
+
+  const VehicleImageWidget({
+    super.key,
+    required this.type,
+    required this.color,
+    required this.size,
+    this.showGlow = false,
+  });
+
+  static IconData _iconFor(String type) {
+    switch (type.toLowerCase()) {
+      case 'truck':     return Icons.local_shipping_rounded;
+      case 'bike':      return Icons.two_wheeler_rounded;
+      case 'auto':      return Icons.electric_rickshaw_rounded;
+      case 'bus':       return Icons.directions_bus_rounded;
+      case 'van':       return Icons.airport_shuttle_rounded;
+      case 'ambulance': return Icons.local_hospital_rounded;
+      case 'tractor':   return Icons.agriculture_rounded;
+      default:          return Icons.directions_car_rounded;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = _iconFor(type);
+    if (!showGlow) return Icon(icon, color: color, size: size);
+    return Stack(alignment: Alignment.center, children: [
+      Container(
+        width:  size * 1.6,
+        height: size * 1.6,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          boxShadow: [BoxShadow(color: color.withOpacity(0.35), blurRadius: size * 0.5)]),
+      ),
+      Icon(icon, color: color, size: size),
+    ]);
   }
 }

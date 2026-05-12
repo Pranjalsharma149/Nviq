@@ -1,4 +1,16 @@
 // lib/services/api_service.dart
+// ═════════════════════════════════════════════════════════════════════════════
+// NVIQ Fleet Tracking API Service
+//
+// ✅ NO DOUBLE OFFSET (Backend already handles GCJ-02 → WGS-84)
+// ✅ DAILY ANALYTICS from /api/analytics/daily (RawGpsLog + DailySummary)
+// ✅ TODAY distance / engine hours / idle hours always accurate
+//    (backend computes from raw GPS logs regardless of app open/closed)
+// ✅ COMPLETE TRIP PLAYBACK INTEGRATION
+// ✅ fetchReferralCode() added with local fallback
+// ✅ FIX: DailyAnalytics class removed — imported from vehicle_model.dart
+//         to avoid duplicate-type conflict with fleet_provider.dart
+// ═════════════════════════════════════════════════════════════════════════════
 
 import 'dart:async';
 import 'dart:convert';
@@ -6,12 +18,17 @@ import 'dart:io';
 import 'dart:math' show min;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+// DailyAnalytics lives in vehicle_model.dart — single source of truth
 import '../models/vehicle_model.dart';
 import '../models/alert_model.dart';
 import '../config/server_config.dart';
 
+// ─────────────────────────────────────────────────────────────────────────────
+// ApiService
+// ─────────────────────────────────────────────────────────────────────────────
 class ApiService {
   static final ApiService _i = ApiService._();
   factory ApiService() => _i;
@@ -24,25 +41,38 @@ class ApiService {
   final http.Client _client = http.Client();
 
   // ── Token & Headers ────────────────────────────────────────────────────────
-  Future<Map<String, String>> _headers() async {
-    final p     = await SharedPreferences.getInstance();
-    final token = p.getString('nviq_token') ?? '';
-    return {
-      'Content-Type':                'application/json',
-      'Accept':                      'application/json',
-      'Authorization':               'Bearer $token',
-      'ngrok-skip-browser-warning':  'true',
-    };
+
+  static Future<String?> getToken() async {
+    try {
+      final p     = await SharedPreferences.getInstance();
+      final token = p.getString('nviq_token');
+      return (token != null && token.isNotEmpty) ? token : null;
+    } catch (e) {
+      debugPrint('getToken error: $e');
+      return null;
+    }
   }
 
   static Future<void> saveToken(String token) async {
     final p = await SharedPreferences.getInstance();
     await p.setString('nviq_token', token);
+    debugPrint('💾 Token saved (${token.length} chars)');
   }
 
   static Future<void> clearToken() async {
     final p = await SharedPreferences.getInstance();
     await p.remove('nviq_token');
+    debugPrint('🗑️ Token cleared');
+  }
+
+  Future<Map<String, String>> _headers() async {
+    final token = await getToken() ?? '';
+    return {
+      'Content-Type':               'application/json',
+      'Accept':                     'application/json',
+      'Authorization':              'Bearer $token',
+      'ngrok-skip-browser-warning': 'true',
+    };
   }
 
   // ── Core request with retry ────────────────────────────────────────────────
@@ -68,31 +98,158 @@ class ApiService {
     try {
       return jsonDecode(res.body) as Map<String, dynamic>;
     } catch (_) {
-      throw ApiException(
-        'Invalid server response',
-        statusCode: res.statusCode,
-      );
+      throw ApiException('Invalid server response', statusCode: res.statusCode);
     }
   }
 
-  // ── Vehicles ───────────────────────────────────────────────────────────────
+  // ═══════════════════════════════════════════════════════════════════════════
+  // DAILY ANALYTICS
+  // Calls /api/analytics/daily which reads from RawGpsLog + DailySummary.
+  // Returns Map<String, DailyAnalytics> where DailyAnalytics is from
+  // vehicle_model.dart — no duplicate class, no type conflict.
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /// Fetch today's analytics for ALL vehicles from the backend.
+  /// Returns a map of vehicleId → DailyAnalytics (from vehicle_model.dart).
+  Future<Map<String, DailyAnalytics>> fetchTodayAnalytics() async {
+    try {
+      final h     = await _headers();
+      final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+      final uri = Uri.parse('$_base/api/analytics/daily')
+          .replace(queryParameters: {'date': today});
+
+      final res = await _req(() => _client.get(uri, headers: h));
+
+      if (res.statusCode == 401) {
+        debugPrint('fetchTodayAnalytics: ❌ 401 Not authorized');
+        return {};
+      }
+
+      final body = _json(res);
+      if (body['success'] != true) {
+        debugPrint('fetchTodayAnalytics: ❌ success=false msg=${body['message']}');
+        return {};
+      }
+
+      final data   = body['data'];
+      final result = <String, DailyAnalytics>{};
+
+      if (data is List) {
+        for (final item in data) {
+          if (item is! Map<String, dynamic>) continue;
+          try {
+            final a = DailyAnalytics.fromMap(item);
+            // vehicle_model.dart's DailyAnalytics.fromMap uses 'totalDistanceKm'
+            // but the backend may send 'vehicleId' separately — read it here.
+            final vid = item['vehicleId']?.toString() ?? '';
+            if (vid.isNotEmpty) result[vid] = a;
+          } catch (e) {
+            debugPrint('fetchTodayAnalytics: parse error: $e');
+          }
+        }
+      } else if (data is Map<String, dynamic>) {
+        try {
+          final a   = DailyAnalytics.fromMap(data);
+          final vid = data['vehicleId']?.toString() ?? '';
+          if (vid.isNotEmpty) result[vid] = a;
+        } catch (e) {
+          debugPrint('fetchTodayAnalytics: parse error: $e');
+        }
+      }
+
+      debugPrint('fetchTodayAnalytics: ✅ got ${result.length} vehicle analytics');
+      return result;
+    } catch (e) {
+      debugPrint('fetchTodayAnalytics: ❌ $e');
+      return {};
+    }
+  }
+
+  /// Fetch analytics for a specific vehicle and date.
+  Future<DailyAnalytics?> fetchVehicleAnalytics({
+    required String   vehicleId,
+    required DateTime date,
+  }) async {
+    try {
+      final h       = await _headers();
+      final dateStr = DateFormat('yyyy-MM-dd').format(date);
+
+      final uri = Uri.parse('$_base/api/analytics/daily')
+          .replace(queryParameters: {
+        'vehicleId': vehicleId,
+        'date':      dateStr,
+      });
+
+      final res  = await _req(() => _client.get(uri, headers: h));
+      final body = _json(res);
+
+      if (body['success'] == true) {
+        final data = body['data'];
+        if (data is Map<String, dynamic>) {
+          return DailyAnalytics.fromMap(data);
+        }
+        if (data is List && data.isNotEmpty) {
+          return DailyAnalytics.fromMap(data.first as Map<String, dynamic>);
+        }
+      }
+      return null;
+    } catch (e) {
+      debugPrint('fetchVehicleAnalytics: ❌ $e');
+      return null;
+    }
+  }
+
+  /// Fetch analytics for a date range (for history/reports).
+  Future<List<DailyAnalytics>> fetchAnalyticsRange({
+    required String   vehicleId,
+    required DateTime from,
+    required DateTime to,
+  }) async {
+    try {
+      final h   = await _headers();
+      final uri = Uri.parse('$_base/api/analytics/daily/range')
+          .replace(queryParameters: {
+        'vehicleId': vehicleId,
+        'from':      DateFormat('yyyy-MM-dd').format(from),
+        'to':        DateFormat('yyyy-MM-dd').format(to),
+      });
+
+      final res  = await _req(() => _client.get(uri, headers: h));
+      final body = _json(res);
+
+      if (body['success'] == true && body['data'] is List) {
+        return (body['data'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map((m) => DailyAnalytics.fromMap(m))
+            .toList();
+      }
+      return [];
+    } catch (e) {
+      debugPrint('fetchAnalyticsRange: ❌ $e');
+      return [];
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // VEHICLES
+  // ═══════════════════════════════════════════════════════════════════════════
+
   Future<List<VehicleModel>> fetchLiveVehicles() async {
     try {
       final h   = await _headers();
-      final res = await _req(() => _client.get(
-          Uri.parse('$_base/api/tracking/live'), headers: h));
+      final res = await _req(() =>
+          _client.get(Uri.parse('$_base/api/tracking/live'), headers: h));
 
-      // ✅ Debug log — remove after confirming it works
       debugPrint('fetchLiveVehicles: status=${res.statusCode} '
           'body=${res.body.substring(0, min(300, res.body.length))}');
 
       if (res.statusCode == 401) {
-        debugPrint('fetchLiveVehicles: ❌ 401 Not authorized — token missing or expired');
+        debugPrint('fetchLiveVehicles: ❌ 401 Not authorized');
         return [];
       }
 
       final body = _json(res);
-
       if (body['success'] != true) {
         debugPrint('fetchLiveVehicles: ❌ success=false message=${body['message']}');
         return [];
@@ -170,18 +327,21 @@ class ApiService {
   Future<bool> deleteVehicle(String id) async {
     try {
       final h   = await _headers();
-      final res = await _req(() => _client.delete(
-          Uri.parse('$_base/api/vehicles/$id'), headers: h));
+      final res = await _req(() =>
+          _client.delete(Uri.parse('$_base/api/vehicles/$id'), headers: h));
       return _json(res)['success'] == true;
     } catch (_) { return false; }
   }
 
-  // ── Alerts ─────────────────────────────────────────────────────────────────
+  // ═══════════════════════════════════════════════════════════════════════════
+  // ALERTS
+  // ═══════════════════════════════════════════════════════════════════════════
+
   Future<List<AlertModel>> fetchAlerts({int limit = 50}) async {
     try {
       final h   = await _headers();
-      final res = await _req(() => _client.get(
-          Uri.parse('$_base/api/alerts?limit=$limit'), headers: h));
+      final res = await _req(() =>
+          _client.get(Uri.parse('$_base/api/alerts?limit=$limit'), headers: h));
       final body = _json(res);
       if (body['success'] != true) return [];
       return (body['data'] as List? ?? [])
@@ -212,21 +372,139 @@ class ApiService {
   Future<int> fetchUnreadAlertCount() async {
     try {
       final h   = await _headers();
-      final res = await _req(() => _client.get(
-          Uri.parse('$_base/api/alerts/unread-count'), headers: h));
+      final res = await _req(() =>
+          _client.get(Uri.parse('$_base/api/alerts/unread-count'), headers: h));
       return (_json(res)['count'] as num?)?.toInt() ?? 0;
     } catch (_) { return 0; }
   }
 
-  // ── Profile ────────────────────────────────────────────────────────────────
-  Future<Map<String, dynamic>> fetchUserProfile({
-    String name = '', String email = '',
-    String phone = '', String location = '',
+  // ═══════════════════════════════════════════════════════════════════════════
+  // REFERRAL
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  Future<String> fetchReferralCode() async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() =>
+          _client.get(Uri.parse('$_base/api/referral/my'), headers: h));
+
+      if (res.statusCode == 200) {
+        final body = _json(res);
+        if (body['success'] == true) {
+          final code = body['code'] as String?;
+          if (code != null && code.isNotEmpty) {
+            debugPrint('fetchReferralCode: ✅ $code');
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setString('nviq_referral_code', code);
+            return code;
+          }
+        }
+      } else if (res.statusCode == 401) {
+        debugPrint('fetchReferralCode: ❌ 401 Not authorized');
+      } else {
+        debugPrint('fetchReferralCode: ❌ status ${res.statusCode}');
+      }
+    } catch (e) {
+      debugPrint('fetchReferralCode: ❌ $e');
+    }
+
+    return _localReferralCode();
+  }
+
+  Future<int> fetchReferralCount() async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() =>
+          _client.get(Uri.parse('$_base/api/referral/my'), headers: h));
+
+      if (res.statusCode == 200) {
+        final body = _json(res);
+        if (body['success'] == true) {
+          return (body['totalReferrals'] as num?)?.toInt() ?? 0;
+        }
+      }
+    } catch (e) {
+      debugPrint('fetchReferralCount: ❌ $e');
+    }
+    return 0;
+  }
+
+  Future<String?> validateReferralCode(String code) async {
+    try {
+      final normalised = code.trim().toUpperCase();
+      if (normalised.isEmpty) return null;
+
+      final res = await _client
+          .get(
+            Uri.parse('$_base/api/referral/validate/$normalised'),
+            headers: {'ngrok-skip-browser-warning': 'true'},
+          )
+          .timeout(_timeout);
+
+      if (res.statusCode == 200) {
+        final body = _json(res);
+        if (body['success'] == true && body['valid'] == true) {
+          return (body['referrerName'] as String?) ?? 'A friend';
+        }
+      }
+    } catch (e) {
+      debugPrint('validateReferralCode: ❌ $e');
+    }
+    return null;
+  }
+
+  Future<bool> applyReferralCode({
+    required String code,
+    String? phone,
   }) async {
     try {
       final h   = await _headers();
-      final res = await _req(() => _client.get(
-          Uri.parse('$_base/api/auth/me'), headers: h));
+      final res = await _req(() => _client.post(
+            Uri.parse('$_base/api/referral/apply'),
+            headers: h,
+            body:    jsonEncode({'code': code.trim().toUpperCase(), 'phone': phone ?? ''}),
+          ));
+      final body = _json(res);
+      debugPrint('applyReferralCode: ${body['message']}');
+      return body['success'] == true;
+    } catch (e) {
+      debugPrint('applyReferralCode: ❌ $e');
+      return false;
+    }
+  }
+
+  Future<String> _localReferralCode() async {
+    try {
+      final prefs  = await SharedPreferences.getInstance();
+      final cached = prefs.getString('nviq_referral_code');
+      if (cached != null && cached.isNotEmpty) return cached;
+
+      final nviqId = prefs.getString('nviq_user_id') ?? '';
+      final code   = nviqId.isNotEmpty
+          ? 'NVIQ-${nviqId.replaceFirst('NV', '').toUpperCase()}'
+          : 'NVIQ-${DateTime.now().millisecondsSinceEpoch % 100000}';
+
+      await prefs.setString('nviq_referral_code', code);
+      return code;
+    } catch (_) {
+      return 'NVIQ-GUEST';
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // PROFILE
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  Future<Map<String, dynamic>> fetchUserProfile({
+    String name     = '',
+    String email    = '',
+    String phone    = '',
+    String location = '',
+  }) async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() =>
+          _client.get(Uri.parse('$_base/api/health'), headers: h));
       return res.statusCode == 200
           ? (_json(res)['data'] as Map<String, dynamic>?) ?? {}
           : {};
@@ -234,8 +512,12 @@ class ApiService {
   }
 
   Future<Map<String, dynamic>> updateUserProfile({
-    String? name, String? email, String? phone,
-    String? location, String? plan, String? fcmToken,
+    String? name,
+    String? email,
+    String? phone,
+    String? location,
+    String? plan,
+    String? fcmToken,
   }) async {
     try {
       final h = await _headers();
@@ -266,88 +548,482 @@ class ApiService {
     } catch (_) { return false; }
   }
 
-  // ── Field normalization ────────────────────────────────────────────────────
-  // Backend sends both lat/lng (best coords) AND latitude/longitude (raw).
-  // We always prefer lat/lng from backend since it already picks the best
-  // available coords (live vs lastKnownLocation fallback).
-  Map<String, dynamic> _norm(Map<String, dynamic> m) {
-    // ✅ Backend already sends best coords as lat/lng
-    // Prefer those, fall back to latitude/longitude
-    final double? lat = ((m['lat'] ?? m['latitude'])  as num?)?.toDouble();
-    final double? lng = ((m['lng'] ?? m['longitude']) as num?)?.toDouble();
+  // ═══════════════════════════════════════════════════════════════════════════
+  // TRIPS
+  // ═══════════════════════════════════════════════════════════════════════════
 
-    // ✅ Validate — reject zero/invalid coords
+  Future<Map<String, dynamic>?> createTrip({
+    required String vehicleId,
+    Map<String, dynamic>? startLocation,
+    double? fuelStart,
+  }) async {
+    try {
+      final h       = await _headers();
+      final payload = <String, dynamic>{
+        'vehicleId': vehicleId,
+        if (startLocation != null) 'startLocation': startLocation,
+        if (fuelStart     != null) 'fuelStart':     fuelStart,
+      };
+
+      final res  = await _req(() => _client.post(
+        Uri.parse('$_base/api/trips'),
+        headers: h,
+        body:    jsonEncode(payload),
+      ));
+      final body = _json(res);
+      if (body['success'] == true) {
+        debugPrint('createTrip: ✅ trip created ${body['data']['id']}');
+        return body['data'] as Map<String, dynamic>;
+      }
+      debugPrint('createTrip: ❌ ${body['message']}');
+      return null;
+    } catch (e) {
+      debugPrint('createTrip: ❌ $e');
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> endTrip({
+    required String tripId,
+    double? totalDistance,
+    double? maxSpeed,
+    double? avgSpeed,
+    Map<String, dynamic>? endLocation,
+    double? fuelEnd,
+    int?    idleTime,
+    int?    alertCount,
+  }) async {
+    try {
+      final h       = await _headers();
+      final payload = <String, dynamic>{
+        if (totalDistance != null) 'totalDistance': totalDistance,
+        if (maxSpeed      != null) 'maxSpeed':      maxSpeed,
+        if (avgSpeed      != null) 'avgSpeed':      avgSpeed,
+        if (endLocation   != null) 'endLocation':   endLocation,
+        if (fuelEnd       != null) 'fuelEnd':       fuelEnd,
+        if (idleTime      != null) 'idleTime':      idleTime,
+        if (alertCount    != null) 'alertCount':    alertCount,
+      };
+
+      final res  = await _req(() => _client.put(
+        Uri.parse('$_base/api/trips/$tripId/end'),
+        headers: h,
+        body:    jsonEncode(payload),
+      ));
+      final body = _json(res);
+      if (body['success'] == true) {
+        debugPrint('endTrip: ✅ trip $tripId ended');
+        return body['data'] as Map<String, dynamic>;
+      }
+      debugPrint('endTrip: ❌ ${body['message']}');
+      return null;
+    } catch (e) {
+      debugPrint('endTrip: ❌ $e');
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>> fetchTrips({
+    String  period    = 'today',
+    String? vehicleId,
+    int     page      = 1,
+    int     limit     = 20,
+    bool?   completed,
+  }) async {
+    try {
+      final h      = await _headers();
+      final params = <String, String>{
+        'period': period,
+        'page':   '$page',
+        'limit':  '$limit',
+        if (vehicleId != null) 'vehicleId': vehicleId,
+        if (completed != null) 'completed': '$completed',
+      };
+
+      final uri  = Uri.parse('$_base/api/trips').replace(queryParameters: params);
+      final res  = await _req(() => _client.get(uri, headers: h));
+      final body = _json(res);
+
+      if (body['success'] == true) {
+        return body['data'] as Map<String, dynamic>? ?? {};
+      }
+      return {'trips': [], 'pagination': {}};
+    } catch (e) {
+      debugPrint('fetchTrips: ❌ $e');
+      return {'trips': [], 'pagination': {}};
+    }
+  }
+
+  Future<Map<String, dynamic>> fetchAnalyticsSummary({
+    String  period    = 'today',
+    String? vehicleId,
+  }) async {
+    try {
+      final h      = await _headers();
+      final params = <String, String>{
+        'period': period,
+        if (vehicleId != null) 'vehicleId': vehicleId,
+      };
+
+      final uri  = Uri.parse('$_base/api/trips/analytics/summary')
+          .replace(queryParameters: params);
+      final res  = await _req(() => _client.get(uri, headers: h));
+      final body = _json(res);
+
+      if (body['success'] == true) {
+        return body['data'] as Map<String, dynamic>? ?? {};
+      }
+      return _emptySummary(period);
+    } catch (e) {
+      debugPrint('fetchAnalyticsSummary: ❌ $e');
+      return _emptySummary(period);
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> fetchVehicleBreakdown({
+    String period = 'today',
+  }) async {
+    try {
+      final h   = await _headers();
+      final uri = Uri.parse('$_base/api/trips/analytics/vehicles')
+          .replace(queryParameters: {'period': period});
+      final res  = await _req(() => _client.get(uri, headers: h));
+      final body = _json(res);
+
+      if (body['success'] == true) {
+        return (body['data'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .toList();
+      }
+      return [];
+    } catch (e) {
+      debugPrint('fetchVehicleBreakdown: ❌ $e');
+      return [];
+    }
+  }
+
+  Future<Map<String, dynamic>?> fetchTrip(String tripId) async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() =>
+          _client.get(Uri.parse('$_base/api/trips/$tripId'), headers: h));
+      final body = _json(res);
+      return body['success'] == true
+          ? body['data'] as Map<String, dynamic>
+          : null;
+    } catch (e) {
+      debugPrint('fetchTrip: ❌ $e');
+      return null;
+    }
+  }
+
+  Future<dynamic> fetchTripHistory(String id, DateTime date) async {
+    try {
+      final h      = await _headers();
+      final params = <String, String>{
+        'vehicleId': id,
+        'date':      date.toIso8601String().substring(0, 10),
+      };
+      final uri  = Uri.parse('$_base/api/trips/history')
+          .replace(queryParameters: params);
+      final res  = await _req(() => _client.get(uri, headers: h));
+      final body = _json(res);
+      return body['success'] == true ? body['data'] : null;
+    } catch (e) {
+      debugPrint('fetchTripHistory: ❌ $e');
+      return null;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // TRIP PLAYBACK
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  Future<List<Map<String, dynamic>>> fetchTripPoints({
+    required String vehicleId,
+    required DateTime date,
+  }) async {
+    try {
+      final h             = await _headers();
+      final formattedDate = DateFormat('yyyy-MM-dd').format(date);
+
+      final uri = Uri.parse('$_base/api/trips/points').replace(queryParameters: {
+        'vehicleId': vehicleId,
+        'date':      formattedDate,
+      });
+
+      final res = await _req(() => _client.get(uri, headers: h));
+
+      if (res.statusCode == 200) {
+        final data   = _json(res);
+        final points = (data['data'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+        debugPrint('fetchTripPoints: ✅ ${points.length} points for $vehicleId on $formattedDate');
+        return points;
+      }
+      debugPrint('fetchTripPoints: ❌ ${res.statusCode}');
+      return [];
+    } on SocketException {
+      debugPrint('fetchTripPoints: ❌ Network error');
+      return [];
+    } catch (e) {
+      debugPrint('fetchTripPoints error: $e');
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> fetchTripPlaybackData({
+    required String vehicleId,
+    required DateTime date,
+    int samplingIntervalSeconds = 5,
+  }) async {
+    try {
+      final h             = await _headers();
+      final formattedDate = DateFormat('yyyy-MM-dd').format(date);
+
+      final uri = Uri.parse('$_base/api/trips/playback').replace(queryParameters: {
+        'vehicleId': vehicleId,
+        'date':      formattedDate,
+        'interval':  '$samplingIntervalSeconds',
+      });
+
+      final res = await _req(() => _client.get(uri, headers: h));
+
+      if (res.statusCode == 200) {
+        final data   = _json(res);
+        final points = (data['data'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+        debugPrint('fetchTripPlaybackData: ✅ ${points.length} sampled points');
+        return points;
+      }
+      return [];
+    } catch (e) {
+      debugPrint('fetchTripPlaybackData error: $e');
+      return [];
+    }
+  }
+
+  Future<Map<String, dynamic>?> fetchTripSummary({
+    required String vehicleId,
+    required DateTime date,
+  }) async {
+    try {
+      final h             = await _headers();
+      final formattedDate = DateFormat('yyyy-MM-dd').format(date);
+
+      final uri = Uri.parse('$_base/api/trips/summary').replace(queryParameters: {
+        'vehicleId': vehicleId,
+        'date':      formattedDate,
+      });
+
+      final res = await _req(() => _client.get(uri, headers: h));
+
+      if (res.statusCode == 200) {
+        final data = _json(res);
+        return (data['data'] as Map<String, dynamic>?);
+      }
+      return null;
+    } catch (e) {
+      debugPrint('fetchTripSummary error: $e');
+      return null;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> fetchTripEvents({
+    required String vehicleId,
+    required DateTime date,
+    String? eventType,
+  }) async {
+    try {
+      final h             = await _headers();
+      final formattedDate = DateFormat('yyyy-MM-dd').format(date);
+
+      final queryParams = <String, String>{
+        'vehicleId': vehicleId,
+        'date':      formattedDate,
+      };
+      if (eventType != null) queryParams['type'] = eventType;
+
+      final uri = Uri.parse('$_base/api/trips/events')
+          .replace(queryParameters: queryParams);
+
+      final res = await _req(() => _client.get(uri, headers: h));
+
+      if (res.statusCode == 200) {
+        final data = _json(res);
+        return (data['data'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+      }
+      return [];
+    } catch (e) {
+      debugPrint('fetchTripEvents error: $e');
+      return [];
+    }
+  }
+
+  Future<List<DateTime>> fetchTripDates({
+    required String vehicleId,
+    required int    year,
+    required int    month,
+  }) async {
+    try {
+      final h   = await _headers();
+      final uri = Uri.parse('$_base/api/trips/dates').replace(queryParameters: {
+        'vehicleId': vehicleId,
+        'year':      '$year',
+        'month':     '$month',
+      });
+
+      final res = await _req(() => _client.get(uri, headers: h));
+
+      if (res.statusCode == 200) {
+        final data  = _json(res);
+        final dates = (data['data'] as List?)
+            ?.map((d) => DateTime.parse(d.toString()))
+            .toList() ?? [];
+        debugPrint('fetchTripDates: ✅ ${dates.length} trip dates for $month/$year');
+        return dates;
+      }
+      return [];
+    } catch (e) {
+      debugPrint('fetchTripDates error: $e');
+      return [];
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> fetchWanwayGpsRecords({
+    required String vehicleId,
+    required String imei,
+    required DateTime startDate,
+    required DateTime endDate,
+  }) async {
+    try {
+      final h        = await _headers();
+      final startStr = DateFormat('yyyy-MM-dd HH:mm:ss').format(startDate);
+      final endStr   = DateFormat('yyyy-MM-dd HH:mm:ss').format(endDate);
+
+      final uri = Uri.parse('$_base/api/gps/records').replace(queryParameters: {
+        'vehicleId': vehicleId,
+        'imei':      imei,
+        'startTime': startStr,
+        'endTime':   endStr,
+      });
+
+      final res = await _req(() => _client.get(uri, headers: h));
+
+      if (res.statusCode == 200) {
+        final data = _json(res);
+        return (data['data'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+      }
+      return [];
+    } catch (e) {
+      debugPrint('fetchWanwayGpsRecords error: $e');
+      return [];
+    }
+  }
+
+  // ── Empty summary fallback ─────────────────────────────────────────────────
+  Map<String, dynamic> _emptySummary(String period) => {
+    'period':           period,
+    'totalTrips':       0,
+    'totalDistanceKm':  0,
+    'totalDurationMin': 0,
+    'totalIdleMin':     0,
+    'totalFuel':        0,
+    'totalAlerts':      0,
+    'avgSpeed':         0,
+    'maxSpeed':         0,
+    'fuelEfficiency':   0,
+    'activeTrips':      0,
+  };
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // FIELD NORMALIZATION
+  // ✅ NO DOUBLE OFFSET — backend already converts GCJ-02 → WGS-84
+  // ═══════════════════════════════════════════════════════════════════════════
+  Map<String, dynamic> _norm(Map<String, dynamic> m) {
+    double? lat = ((m['lat'] ?? m['latitude'])  as num?)?.toDouble();
+    double? lng = ((m['lng'] ?? m['longitude']) as num?)?.toDouble();
+
     final bool validCoords = lat != null && lng != null &&
         !(lat == 0.0 && lng == 0.0) &&
         lat >= -90  && lat <= 90 &&
         lng >= -180 && lng <= 180;
 
-    // ── lastKnownLocation subdocument ─────────────────────────────────────
     final lklRaw = m['lastKnownLocation'];
     Map<String, dynamic>? lkl;
     if (lklRaw is Map<String, dynamic>) {
-      final double? lklLat =
+      final lklLat =
           (lklRaw['latitude']  as num?)?.toDouble() ??
           (lklRaw['lat']       as num?)?.toDouble();
-      final double? lklLng =
+      final lklLng =
           (lklRaw['longitude'] as num?)?.toDouble() ??
           (lklRaw['lng']       as num?)?.toDouble();
+
       lkl = {
         ...lklRaw,
         'latitude':  lklLat,
         'longitude': lklLng,
         'speed':     (lklRaw['speed']    as num?)?.toDouble(),
-        'heading':   (lklRaw['heading']  as num?)?.toDouble(),
+        'heading':   (lklRaw['heading']  ?? lklRaw['course'] as num?)?.toDouble(),
         'altitude':  (lklRaw['altitude'] as num?)?.toDouble(),
         'voltage':   (lklRaw['voltage']  as num?)?.toDouble(),
-        'odometer':  (lklRaw['odometer'] as num?)?.toDouble(),
-        'address':    lklRaw['address']   as String?,
-        'timestamp':  lklRaw['timestamp'] as String?,
+        'odometer':  (lklRaw['odometer'] ?? lklRaw['mileage'] as num?)?.toDouble(),
+        'address':   (lklRaw['address'] ?? lklRaw['positionDetail']) as String?,
+        'timestamp': (lklRaw['timestamp'] ?? lklRaw['lastTime']) as String?,
       };
     }
 
     return {
       ...m,
-
-      // ── Core identity ─────────────────────────────────────────────────────
-      'id': (m['id'] ?? m['_id'] ?? m['vehicleId'] ?? '').toString(),
-
-      // ── Best coords — what the map marker uses ────────────────────────────
-      // validCoords=false means device has never moved → use null so map
-      // falls back to lastKnownLocation coords instead of showing 0,0
+      'id':        (m['id'] ?? m['_id'] ?? m['vehicleId'] ?? '').toString(),
       'lat':       validCoords ? lat : null,
       'lng':       validCoords ? lng : null,
       'latitude':  validCoords ? lat : null,
       'longitude': validCoords ? lng : null,
-
-      // ── Driver field aliases ──────────────────────────────────────────────
-      'driverName':  m['driverName']  ?? m['pocName'],
-      'driverPhone': m['driverPhone'] ?? m['pocContact'],
-
-      // ── Timestamp aliases ─────────────────────────────────────────────────
-      'timestamp': m['timestamp'] ?? m['lastUpdate'],
-
-      // ── GPS signal aliases ────────────────────────────────────────────────
-      'gps':       m['gps'] ?? m['gpsSignal'] ?? true,
-      'gpsSignal': m['gps'] ?? m['gpsSignal'] ?? true,
-
-      // ── Offline-state fields ──────────────────────────────────────────────
-      'isOnline':        m['isOnline']       ?? false,
-      'lastOnlineAt':    m['lastOnlineAt'],
-      'offlineDuration': m['offlineDuration'],
-
-      // ── Last known location subdocument ──────────────────────────────────
+      'driverName':        m['driverName']  ?? m['pocName'],
+      'driverPhone':       m['driverPhone'] ?? m['pocContact'],
+      'timestamp':         m['timestamp']   ?? m['lastUpdate'],
+      'gps':               m['gps']         ?? m['gpsSignal'] ?? true,
+      'gpsSignal':         m['gps']         ?? m['gpsSignal'] ?? true,
+      'isOnline':          m['isOnline']    ?? false,
+      'lastOnlineAt':      m['lastOnlineAt'],
+      'offlineDuration':   m['offlineDuration'],
+      'formattedLocation': m['formattedLocation']
+                        ?? m['address']
+                        ?? m['positionDetail']
+                        ?? m['location'],
+      'location':          m['location'] ?? m['address'],
       'lastKnownLocation': lkl,
     };
   }
 
+  // ── Misc ───────────────────────────────────────────────────────────────────
   void initialize() {}
   void dispose() => _client.close();
+  Future<void> sendCommand(String id, String s) async {}
+
+  // fetchMileageReport delegates to fetchVehicleAnalytics
+  // Both return DailyAnalytics from vehicle_model.dart — no type conflict
+  Future<DailyAnalytics?> fetchMileageReport(String vehicleId, DateTime date) =>
+      fetchVehicleAnalytics(vehicleId: vehicleId, date: date);
+
+  Future<Object?> fetchDeviceInfo(String vehicleId) async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() =>
+          _client.get(Uri.parse('$_base/api/vehicles/$vehicleId'), headers: h));
+      if (res.statusCode == 200) {
+        final body = _json(res);
+        return body['success'] == true ? body['data'] : null;
+      }
+      return null;
+    } catch (_) { return null; }
+  }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
 class ApiException implements Exception {
   final String message;
   final int?   statusCode;
   const ApiException(this.message, {this.statusCode});
-  @override String toString() => message;
+  @override
+  String toString() => message;
 }

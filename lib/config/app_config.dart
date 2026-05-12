@@ -13,4 +13,6 @@ class AppConfig {
   );
   static const String appVersion = '2.1.7';
   const AppConfig();
+
+  static num? get wanwayLatOffset => null;
 }
