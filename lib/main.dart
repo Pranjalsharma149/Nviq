@@ -11,6 +11,8 @@ import 'providers/app_settings_provider.dart';
 import 'providers/fleet_provider.dart';
 import 'screens/splash_screen.dart';
 import 'screens/login_screen.dart';
+import 'screens/pin_screen.dart';        // ✨ ADD THIS
+import 'screens/recovery_screen.dart';   // ✨ ADD THIS
 import 'screens/home_shell.dart';
 import 'services/api_service.dart';
 import 'services/socket_service.dart';
@@ -75,9 +77,11 @@ class NviqApp extends StatelessWidget {
               theme: _buildTheme(isDark: s.darkMode),
               initialRoute: '/splash',
               routes: {
-                '/splash': (_) => const SplashScreen(),
-                '/login':  (_) => const LoginScreen(),
-                '/home':   (_) => const HomeShell(),
+                '/splash':    (_) => const SplashScreen(),
+                '/login':     (_) => const LoginScreen(),
+                '/pin':       (_) => const PinScreen(mode: PinMode.verify, phone: ''),  // ✨ ADD THIS
+                '/recovery':  (_) => const RecoveryScreen(),                            // ✨ ADD THIS
+                '/home':      (_) => const HomeShell(),
               },
               // ✅ KEY FIX: Re-expose providers below the Navigator so that
               //    every routed screen can access AppSettingsProvider and
@@ -93,6 +97,53 @@ class NviqApp extends StatelessWidget {
                   ],
                   child: AppThemeWrapper(
                     child: child ?? const SizedBox(),
+                  ),
+                );
+              },
+              // ✨ OPTIONAL: Handle unknown routes gracefully
+              onUnknownRoute: (RouteSettings settings) {
+                return MaterialPageRoute(
+                  builder: (context) => Scaffold(
+                    backgroundColor: const Color(0xff08080c),
+                    body: Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Icon(
+                            Icons.warning_amber_rounded,
+                            size: 64,
+                            color: Colors.orange,
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            'Route Not Found',
+                            style: GoogleFonts.poppins(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Route: ${settings.name}',
+                            style: GoogleFonts.poppins(
+                              fontSize: 14,
+                              color: Colors.grey,
+                            ),
+                          ),
+                          const SizedBox(height: 24),
+                          ElevatedButton(
+                            onPressed: () =>
+                                Navigator.pushNamedAndRemoveUntil(
+                              context,
+                              '/home',
+                              (route) => false,
+                            ),
+                            child: const Text('Go Home'),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 );
               },
@@ -136,4 +187,4 @@ class NviqApp extends StatelessWidget {
       useMaterial3: true,
     );
   }
-}
+}     

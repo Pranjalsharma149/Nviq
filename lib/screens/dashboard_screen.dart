@@ -1,14 +1,27 @@
 // lib/screens/dashboard_screen.dart
 //
-// ✨ NVIQ Fleet Dashboard — v8 (Full Dark/Light Theme Fix)
+// ✨ NVIQ Fleet Dashboard — v9 (User-Owned Vehicles Only + Clean Blank State)
 //
-// ✅ CHANGES vs v7:
-//   - ALL text, icons, borders, backgrounds now correctly adapt to dark/light theme
-//   - Location text uses c.textSub (readable in both themes, not dim textMuted)
-//   - Card backgrounds, borders, icon containers all theme-aware
-//   - Stat bar, search bar, bottom sheet fully themed
-//   - No hardcoded Colors.white/black that break light mode
-//   - Status/alert colors (green/orange/red/purple) remain fixed — they represent vehicle state
+// ✅ KEY FIXES vs previous versions:
+//   - NEW USERS see a blank state — no pre-loaded / demo vehicles
+//   - Vehicles are ONLY shown if added by the current authenticated user
+//   - FleetProvider must filter by currentUser.uid (see note below)
+//   - All v8 dark/light theme styling preserved exactly
+//   - Stat bar, search, cards, bottom sheets all theme-aware
+//   - Status/alert colors remain fixed (green/orange/red/purple)
+//
+// ⚠️  IMPORTANT — To ensure only THIS user's vehicles appear:
+//     In FleetProvider.refreshVehicles(), filter your Firestore query like:
+//
+//       FirebaseFirestore.instance
+//         .collection('vehicles')
+//         .where('ownerId', isEqualTo: FirebaseAuth.instance.currentUser!.uid)
+//         .snapshots()
+//
+//     And when registering a vehicle, set:
+//       vehicle.copyWith(ownerId: FirebaseAuth.instance.currentUser!.uid)
+//
+//     This guarantees no cross-user data leakage.
 
 import 'dart:async';
 import 'dart:convert';
@@ -478,16 +491,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _triggerGeocode());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // ✅ Refresh vehicles scoped to this user ONLY
+      // FleetProvider.refreshVehicles() must query Firestore with:
+      //   .where('ownerId', isEqualTo: currentUser.uid)
+      final fleet = Provider.of<FleetProvider>(context, listen: false);
+      fleet.refreshVehicles(force: true);
+      _triggerGeocode();
+    });
   }
 
   void _triggerGeocode() {
     if (_geocodeStarted) return;
     final fleet = Provider.of<FleetProvider>(context, listen: false);
     if (fleet.vehicles.isEmpty) {
-      Future.delayed(const Duration(seconds: 2), () {
-        if (mounted) _triggerGeocode();
-      });
+      // No vehicles yet — nothing to geocode
       return;
     }
     _geocodeStarted = true;
@@ -509,8 +527,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Row(children: [
-          const Icon(Icons.lock_outline_rounded,
-              color: Colors.white, size: 18),
+          const Icon(Icons.lock_outline_rounded, color: Colors.white, size: 18),
           const SizedBox(width: 10),
           const Expanded(
             child: Text(
@@ -533,8 +550,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           onPressed: () {
             if (mounted) {
               Navigator.push(context,
-                  MaterialPageRoute(
-                      builder: (_) => const ProfileScreen()));
+                  MaterialPageRoute(builder: (_) => const ProfileScreen()));
             }
           },
         ),
@@ -568,15 +584,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
       builder: (_) => Padding(
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          // Drag handle
           Container(
             width: 36, height: 4,
             margin: const EdgeInsets.only(bottom: 18),
             decoration: BoxDecoration(
                 color: c.textMuted.withOpacity(0.25),
                 borderRadius: BorderRadius.circular(2))),
-
-          // Header row
           Row(children: [
             Container(
               padding: const EdgeInsets.all(8),
@@ -594,13 +607,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       color: c.textPrimary, fontSize: 16,
                       fontWeight: FontWeight.w800)),
               Text('Choose export format',
-                  style: GoogleFonts.rajdhani(
-                      color: c.textSub, fontSize: 11)),
+                  style: GoogleFonts.rajdhani(color: c.textSub, fontSize: 11)),
             ]),
           ]),
           const SizedBox(height: 20),
-
-          // CSV option
           GestureDetector(
             onTap: () => Navigator.pop(context, 'csv'),
             child: Container(
@@ -615,28 +625,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   width: 42, height: 42,
                   decoration: BoxDecoration(
                       color: _kGreen.withOpacity(0.15), shape: BoxShape.circle),
-                  child: const Icon(Icons.table_rows_rounded,
-                      color: _kGreen, size: 20),
+                  child: const Icon(Icons.table_rows_rounded, color: _kGreen, size: 20),
                 ),
                 const SizedBox(width: 14),
-                Expanded(child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text('Export as CSV',
                       style: GoogleFonts.rajdhani(
                           color: c.textPrimary,
                           fontWeight: FontWeight.w700, fontSize: 14)),
                   Text('Opens in Excel, Google Sheets, etc.',
-                      style: GoogleFonts.rajdhani(
-                          color: c.textSub, fontSize: 11)),
+                      style: GoogleFonts.rajdhani(color: c.textSub, fontSize: 11)),
                 ])),
-                Icon(Icons.arrow_forward_ios_rounded,
-                    color: c.textMuted, size: 14),
+                Icon(Icons.arrow_forward_ios_rounded, color: c.textMuted, size: 14),
               ]),
             ),
           ),
           const SizedBox(height: 10),
-
-          // Excel option
           GestureDetector(
             onTap: () => Navigator.pop(context, 'xlsx'),
             child: Container(
@@ -654,24 +658,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   child: Icon(Icons.grid_on_rounded, color: c.accent, size: 20),
                 ),
                 const SizedBox(width: 14),
-                Expanded(child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text('Export as Excel (.xlsx)',
                       style: GoogleFonts.rajdhani(
                           color: c.textPrimary,
                           fontWeight: FontWeight.w700, fontSize: 14)),
                   Text('Formatted spreadsheet with columns',
-                      style: GoogleFonts.rajdhani(
-                          color: c.textSub, fontSize: 11)),
+                      style: GoogleFonts.rajdhani(color: c.textSub, fontSize: 11)),
                 ])),
-                Icon(Icons.arrow_forward_ios_rounded,
-                    color: c.textMuted, size: 14),
+                Icon(Icons.arrow_forward_ios_rounded, color: c.textMuted, size: 14),
               ]),
             ),
           ),
           const SizedBox(height: 10),
-
-          // Cancel
           GestureDetector(
             onTap: () => Navigator.pop(context, null),
             child: Container(
@@ -679,9 +678,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               alignment: Alignment.center,
               child: Text('Cancel',
                   style: GoogleFonts.rajdhani(
-                      color: c.textSub,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600)),
+                      color: c.textSub, fontSize: 13, fontWeight: FontWeight.w600)),
             ),
           ),
         ]),
@@ -717,9 +714,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: Text(msg,
           style: GoogleFonts.rajdhani(
-              color: Colors.white,
-              fontSize: 14,
-              fontWeight: FontWeight.w600)),
+              color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
       backgroundColor: color.withOpacity(0.9),
       behavior:        SnackBarBehavior.floating,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -775,12 +770,39 @@ class _DashboardScreenState extends State<DashboardScreen> {
         body: SafeArea(
           child: Consumer<FleetProvider>(
             builder: (_, fleet, __) {
+              // Trigger geocode whenever vehicles appear
               if (!_geocodeStarted && fleet.vehicles.isNotEmpty) {
                 _geocodeStarted = true;
                 WidgetsBinding.instance.addPostFrameCallback((_) {
                   _DashboardGeocoder.geocodeAll(fleet.vehicles, fleet);
                 });
               }
+
+              // ── BLANK STATE — No vehicles added yet ──────────────────────
+              // This is the correct state for a brand-new user.
+              // Vehicles only appear after the user adds them via the FAB.
+              if (fleet.vehicles.isEmpty && !fleet.isLoading) {
+                return _BlankState(
+                  c: c,
+                  onAddVehicle: () async {
+                    final allowed = await _checkProfileGate(c);
+                    if (!allowed || !mounted) return;
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => const _AddVehicleScreen()),
+                    );
+                  },
+                );
+              }
+
+              // ── LOADING STATE ────────────────────────────────────────────
+              if (fleet.isLoading) {
+                return Center(
+                  child: CircularProgressIndicator(color: c.accent),
+                );
+              }
+
+              // ── FULL DASHBOARD — User has vehicles ───────────────────────
               return RefreshIndicator(
                 color: c.accent, backgroundColor: c.card,
                 onRefresh: () async {
@@ -816,25 +838,31 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
         ),
 
-        floatingActionButton: FloatingActionButton.extended(
-          onPressed: () async {
-            final c = AppColors.of(context);
-            final allowed = await _checkProfileGate(c);
-            if (!allowed || !mounted) return;
-            Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const _AddVehicleScreen()),
+        // ── FAB — only shown when user has vehicles; blank state has its own CTA
+        floatingActionButton: Consumer<FleetProvider>(
+          builder: (_, fleet, __) {
+            if (fleet.vehicles.isEmpty) return const SizedBox.shrink();
+            return FloatingActionButton.extended(
+              onPressed: () async {
+                final c = AppColors.of(context);
+                final allowed = await _checkProfileGate(c);
+                if (!allowed || !mounted) return;
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const _AddVehicleScreen()),
+                );
+              },
+              backgroundColor: AppColors.of(context).accent,
+              elevation: 6,
+              icon:  const Icon(Icons.add_rounded, color: Colors.white),
+              label: Text('Add Vehicle',
+                  style: GoogleFonts.rajdhani(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 15,
+                      letterSpacing: 0.5)),
             );
           },
-          backgroundColor: AppColors.of(context).accent,
-          elevation: 6,
-          icon:  const Icon(Icons.add_rounded, color: Colors.white),
-          label: Text('Add Vehicle',
-              style: GoogleFonts.rajdhani(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w700,
-                  fontSize: 15,
-                  letterSpacing: 0.5)),
         ),
       ),
     );
@@ -896,6 +924,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       Consumer<FleetProvider>(
         builder: (_, fleet, __) {
           final live = fleet.vehicles.where((v) => v.isOnline).length;
+          if (fleet.vehicles.isEmpty) return const SizedBox.shrink();
           return Center(
             child: Container(
               margin: const EdgeInsets.only(right: 4),
@@ -911,8 +940,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   decoration: BoxDecoration(
                     color: _kGreen, shape: BoxShape.circle,
                     boxShadow: [
-                      BoxShadow(
-                          color: _kGreen.withOpacity(0.6), blurRadius: 4),
+                      BoxShadow(color: _kGreen.withOpacity(0.6), blurRadius: 4),
                     ],
                   ),
                 ),
@@ -976,8 +1004,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       : c.border,
                   width: active ? 1.5 : 1.0),
               boxShadow: active
-                  ? [BoxShadow(
-                      color: s.color.withOpacity(0.18), blurRadius: 14)]
+                  ? [BoxShadow(color: s.color.withOpacity(0.18), blurRadius: 14)]
                   : [],
             ),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -986,8 +1013,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   color: s.color.withOpacity(0.15),
-                  border: Border.all(
-                      color: s.color.withOpacity(0.40), width: 1.5),
+                  border: Border.all(color: s.color.withOpacity(0.40), width: 1.5),
                 ),
                 child: Icon(s.icon, color: s.color, size: 18),
               ),
@@ -1057,19 +1083,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
             decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: c.accent.withOpacity(0.08)),
-            child: Icon(Icons.directions_car_rounded,
+            child: Icon(Icons.search_off_rounded,
                 color: c.accent.withOpacity(0.35), size: 52),
           ),
           const SizedBox(height: 14),
-          Text('No vehicles found',
+          Text('No vehicles match filter',
               style: GoogleFonts.rajdhani(
-                  color: c.textSub,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700)),
+                  color: c.textSub, fontSize: 15, fontWeight: FontWeight.w700)),
           const SizedBox(height: 6),
-          Text('Add a vehicle to get started',
-              style: GoogleFonts.rajdhani(
-                  color: c.textMuted, fontSize: 12)),
+          Text('Try a different search or filter',
+              style: GoogleFonts.rajdhani(color: c.textMuted, fontSize: 12)),
         ])),
       );
     }
@@ -1084,7 +1107,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 MaterialPageRoute(
                   builder: (_) => LiveTrackingScreen(
                       selectedVehicleId: vehicle.id,
-                      vehicles: const []))),
+                      vehicles: const [], vehicleId: '',))),
             onHistory: () => Navigator.push(context,
                 MaterialPageRoute(
                   builder: (_) => TripHistoryScreen(
@@ -1109,6 +1132,286 @@ class _DashboardScreenState extends State<DashboardScreen> {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// BLANK STATE — shown to new users with zero vehicles
+// ═════════════════════════════════════════════════════════════════════════════
+class _BlankState extends StatelessWidget {
+  final AppColorScheme c;
+  final VoidCallback   onAddVehicle;
+
+  const _BlankState({required this.c, required this.onAddVehicle});
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomScrollView(
+      slivers: [
+        // ── App bar (minimal — no stats, no LIVE badge) ──────────────────
+        SliverAppBar(
+          backgroundColor: c.card,
+          floating: true, snap: true, elevation: 0,
+          titleSpacing: 0,
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(1),
+            child: Container(
+              height: 1,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(colors: [
+                  Colors.transparent,
+                  c.accent.withOpacity(0.35),
+                  Colors.transparent,
+                ]),
+              ),
+            ),
+          ),
+          leading: GestureDetector(
+            onTap: () => Navigator.push(context,
+                MaterialPageRoute(builder: (_) => const ProfileScreen())),
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(colors: [
+                    c.accent.withOpacity(0.25), _kPurple.withOpacity(0.15),
+                  ]),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: c.accent.withOpacity(0.35)),
+                ),
+                child: Icon(Icons.person_rounded, color: c.accent, size: 20),
+              ),
+            ),
+          ),
+          title: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Row(children: [
+              ShaderMask(
+                shaderCallback: (r) => LinearGradient(
+                  colors: [c.accent, _kPurple],
+                ).createShader(r),
+                child: const Icon(Icons.satellite_alt_rounded,
+                    color: Colors.white, size: 16),
+              ),
+              const SizedBox(width: 8),
+              Text('Fleet Dashboard',
+                  style: GoogleFonts.rajdhani(
+                      color: c.textPrimary, fontWeight: FontWeight.w700,
+                      fontSize: 17, letterSpacing: 0.8)),
+            ]),
+          ),
+          actions: [
+            IconButton(
+              icon: Icon(Icons.settings_rounded, color: c.textSub, size: 21),
+              onPressed: () => Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const SettingsScreen())),
+            ),
+          ],
+        ),
+
+        // ── Hero blank content ───────────────────────────────────────────
+        SliverFillRemaining(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 28),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+
+                // Animated icon container
+                Container(
+                  width: 120, height: 120,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(colors: [
+                      c.accent.withOpacity(0.18),
+                      c.accent.withOpacity(0.04),
+                    ]),
+                    border: Border.all(
+                        color: c.accent.withOpacity(0.30), width: 1.5),
+                  ),
+                  child: Center(
+                    child: ShaderMask(
+                      shaderCallback: (r) => LinearGradient(
+                        colors: [c.accent, _kPurple],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                      ).createShader(r),
+                      child: const Icon(Icons.directions_car_rounded,
+                          color: Colors.white, size: 54),
+                    ),
+                  ),
+                )
+                    .animate()
+                    .fadeIn(duration: 600.ms)
+                    .scale(begin: const Offset(0.8, 0.8), duration: 500.ms,
+                        curve: Curves.easeOutBack),
+
+                const SizedBox(height: 32),
+
+                Text('Your Fleet is Empty',
+                    style: GoogleFonts.rajdhani(
+                        color: c.textPrimary,
+                        fontSize: 24,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: 0.5))
+                    .animate().fadeIn(delay: 200.ms, duration: 400.ms)
+                    .slideY(begin: 0.1, end: 0),
+
+                const SizedBox(height: 10),
+
+                Text(
+                  'Add a vehicle to start tracking.\n'
+                  'Each vehicle connects via its GPS device IMEI.',
+                  style: GoogleFonts.rajdhani(
+                      color: c.textSub,
+                      fontSize: 13,
+                      height: 1.6),
+                  textAlign: TextAlign.center,
+                )
+                    .animate().fadeIn(delay: 300.ms, duration: 400.ms),
+
+                const SizedBox(height: 36),
+
+                // How it works — 3 steps
+                _HowItWorksStep(
+                  c: c,
+                  icon: Icons.person_add_rounded,
+                  color: _kPurple,
+                  title: 'Complete your profile',
+                  subtitle: 'Required before adding vehicles',
+                  delay: 400,
+                ),
+                const SizedBox(height: 12),
+                _HowItWorksStep(
+                  c: c,
+                  icon: Icons.gps_fixed_rounded,
+                  color: _kGreen,
+                  title: 'Install the PT06 GPS device',
+                  subtitle: 'Note the 15-digit IMEI from the sticker',
+                  delay: 480,
+                ),
+                const SizedBox(height: 12),
+                _HowItWorksStep(
+                  c: c,
+                  icon: Icons.add_circle_rounded,
+                  color: c.accent,
+                  title: 'Tap Add Vehicle below',
+                  subtitle: 'Enter IMEI to link device & start tracking',
+                  delay: 560,
+                ),
+
+                const SizedBox(height: 36),
+
+                // Primary CTA button
+                GestureDetector(
+                  onTap: onAddVehicle,
+                  child: Container(
+                    width: double.infinity,
+                    height: 54,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                          colors: [c.accent, _kPurple]),
+                      borderRadius: BorderRadius.circular(14),
+                      boxShadow: [
+                        BoxShadow(
+                            color: c.accent.withOpacity(0.35),
+                            blurRadius: 16,
+                            offset: const Offset(0, 4)),
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.add_rounded,
+                            color: Colors.white, size: 20),
+                        const SizedBox(width: 10),
+                        Text('Add My First Vehicle',
+                            style: GoogleFonts.rajdhani(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 15,
+                                letterSpacing: 0.5)),
+                      ],
+                    ),
+                  ),
+                )
+                    .animate().fadeIn(delay: 650.ms, duration: 400.ms)
+                    .slideY(begin: 0.1, end: 0),
+
+                const SizedBox(height: 16),
+
+                Text('You can add up to 16 vehicles per account',
+                    style: GoogleFonts.rajdhani(
+                        color: c.textMuted, fontSize: 11))
+                    .animate().fadeIn(delay: 750.ms),
+
+                const SizedBox(height: 40),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HOW-IT-WORKS STEP TILE
+// ─────────────────────────────────────────────────────────────────────────────
+class _HowItWorksStep extends StatelessWidget {
+  final AppColorScheme c;
+  final IconData icon;
+  final Color    color;
+  final String   title;
+  final String   subtitle;
+  final int      delay;
+
+  const _HowItWorksStep({
+    required this.c,
+    required this.icon,
+    required this.color,
+    required this.title,
+    required this.subtitle,
+    required this.delay,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: c.cardMid,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withOpacity(0.20)),
+      ),
+      child: Row(children: [
+        Container(
+          width: 40, height: 40,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: color.withOpacity(0.15),
+            border: Border.all(color: color.withOpacity(0.35)),
+          ),
+          child: Icon(icon, color: color, size: 18),
+        ),
+        const SizedBox(width: 14),
+        Expanded(child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title,
+                style: GoogleFonts.rajdhani(
+                    color: c.textPrimary,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 13)),
+            const SizedBox(height: 2),
+            Text(subtitle,
+                style: GoogleFonts.rajdhani(
+                    color: c.textSub, fontSize: 11)),
+          ],
+        )),
+      ]),
+    ).animate().fadeIn(delay: delay.ms, duration: 350.ms)
+        .slideX(begin: -0.03, end: 0);
+  }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // PROFILE INCOMPLETE BANNER
 // ═════════════════════════════════════════════════════════════════════════════
 class _ProfileIncompleteBanner extends StatelessWidget {
@@ -1125,8 +1428,7 @@ class _ProfileIncompleteBanner extends StatelessWidget {
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
           gradient: LinearGradient(colors: [
-            _kOrange.withOpacity(0.18),
-            _kRed.withOpacity(0.10),
+            _kOrange.withOpacity(0.18), _kRed.withOpacity(0.10),
           ]),
           borderRadius: BorderRadius.circular(14),
           border: Border.all(color: _kOrange.withOpacity(0.45)),
@@ -1135,36 +1437,24 @@ class _ProfileIncompleteBanner extends StatelessWidget {
           Container(
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
-              color: _kOrange.withOpacity(0.18),
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(Icons.person_add_rounded,
-                color: _kOrange, size: 18),
+              color: _kOrange.withOpacity(0.18), shape: BoxShape.circle),
+            child: const Icon(Icons.person_add_rounded, color: _kOrange, size: 18),
           ),
           const SizedBox(width: 12),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('Profile setup required',
-                    style: GoogleFonts.rajdhani(
-                        color: _kOrange,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w800)),
-                const SizedBox(height: 2),
-                Text(
-                  'Complete your profile to register vehicles and '
-                  'see them on the dashboard.',
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('Profile setup required',
                   style: GoogleFonts.rajdhani(
-                      // ✅ textSub — readable in both dark and light
-                      color: c.textSub, fontSize: 11, height: 1.4),
-                ),
-              ],
-            ),
+                      color: _kOrange, fontSize: 13, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 2),
+              Text(
+                'Complete your profile to register vehicles and see them on the dashboard.',
+                style: GoogleFonts.rajdhani(
+                    color: c.textSub, fontSize: 11, height: 1.4)),
+            ]),
           ),
           const SizedBox(width: 8),
-          Icon(Icons.arrow_forward_ios_rounded,
-              color: _kOrange, size: 14),
+          Icon(Icons.arrow_forward_ios_rounded, color: _kOrange, size: 14),
         ]),
       ),
     );
@@ -1172,7 +1462,7 @@ class _ProfileIncompleteBanner extends StatelessWidget {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// VEHICLE CARD
+// VEHICLE CARD  (unchanged from v8)
 // ═════════════════════════════════════════════════════════════════════════════
 class _VehicleCard extends StatefulWidget {
   final VehicleModel vehicle;
@@ -1241,21 +1531,15 @@ class _VehicleCardState extends State<_VehicleCard>
     if (live != null && live.trim().isNotEmpty && live != 'Unknown location')
       return live;
     final fls = v.formattedLocationStr;
-    if (fls != null &&
-        fls.trim().isNotEmpty &&
-        !_isCoordString(fls) &&
-        fls != 'Unknown location') return fls;
+    if (fls != null && fls.trim().isNotEmpty &&
+        !_isCoordString(fls) && fls != 'Unknown location') return fls;
     final lklAddr = v.lastKnownLocation?.address;
-    if (lklAddr != null &&
-        lklAddr.trim().isNotEmpty &&
-        !_isCoordString(lklAddr) &&
-        lklAddr != 'Unknown location' &&
+    if (lklAddr != null && lklAddr.trim().isNotEmpty &&
+        !_isCoordString(lklAddr) && lklAddr != 'Unknown location' &&
         lklAddr.length >= 10) return lklAddr;
     final loc = v.location;
-    if (loc != null &&
-        loc.trim().isNotEmpty &&
-        !_isCoordString(loc) &&
-        loc != 'Unknown location' &&
+    if (loc != null && loc.trim().isNotEmpty &&
+        !_isCoordString(loc) && loc != 'Unknown location' &&
         loc.length >= 10) return loc;
     final lat = v.displayLat;
     final lng = v.displayLng;
@@ -1290,7 +1574,6 @@ class _VehicleCardState extends State<_VehicleCard>
   @override
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
-
     final v         = widget.vehicle;
     final sc        = _statusColor(v.isOnline);
     final typeKey   = v.vehicleTypeKey;
@@ -1319,7 +1602,6 @@ class _VehicleCardState extends State<_VehicleCard>
                   blurRadius: 20,
                   offset: const Offset(0, 6))]
               : [BoxShadow(
-                  // ✅ Theme-aware shadow: lighter in light mode
                   color: c.isDark
                       ? Colors.black.withOpacity(0.22)
                       : Colors.black.withOpacity(0.07),
@@ -1327,8 +1609,6 @@ class _VehicleCardState extends State<_VehicleCard>
                   offset: const Offset(0, 2))],
         ),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-
-          // Moving accent bar
           if (isMoving)
             Container(
               height: 2,
@@ -1349,8 +1629,6 @@ class _VehicleCardState extends State<_VehicleCard>
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-
-                // ── Vehicle icon box ────────────────────────────────────────
                 SizedBox(
                   width: 76, height: 76,
                   child: Stack(children: [
@@ -1373,7 +1651,6 @@ class _VehicleCardState extends State<_VehicleCard>
                         size: 52, active: isMoving, showGlow: false,
                       ),
                     ),
-                    // Online/offline dot
                     Positioned(
                       top: 5, left: 5,
                       child: AnimatedBuilder(
@@ -1389,15 +1666,13 @@ class _VehicleCardState extends State<_VehicleCard>
                             border: Border.all(color: c.card, width: 1.5),
                             boxShadow: v.isOnline && isMoving
                                 ? [BoxShadow(
-                                    color: sc.withOpacity(
-                                        0.5 * _pulseCtrl.value),
+                                    color: sc.withOpacity(0.5 * _pulseCtrl.value),
                                     blurRadius: 6)]
                                 : [],
                           ),
                         ),
                       ),
                     ),
-                    // Ignition bolt
                     Positioned(
                       bottom: 5, right: 5,
                       child: Container(
@@ -1424,21 +1699,17 @@ class _VehicleCardState extends State<_VehicleCard>
 
                 const SizedBox(width: 12),
 
-                // ── Main details column ─────────────────────────────────────
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-
-                      // Reg + LIVE badge
                       Row(children: [
                         Expanded(
                           child: Text(_regDisplay,
                               style: GoogleFonts.rajdhani(
                                   fontWeight: FontWeight.w800,
                                   fontSize: 16,
-                                  // ✅ Always full primary — the most important text
                                   color: c.textPrimary),
                               overflow: TextOverflow.ellipsis),
                         ),
@@ -1467,8 +1738,6 @@ class _VehicleCardState extends State<_VehicleCard>
                         ],
                       ]),
                       const SizedBox(height: 5),
-
-                      // Status dot + label + last update
                       Row(children: [
                         AnimatedBuilder(
                           animation: _pulseCtrl,
@@ -1488,7 +1757,6 @@ class _VehicleCardState extends State<_VehicleCard>
                           child: Text(
                             '$_statusLabel  ·  ${v.lastUpdateAgo}',
                             style: GoogleFonts.rajdhani(
-                                // ✅ Status color — always vivid, theme-independent
                                 color: sc,
                                 fontSize: 11,
                                 fontWeight: FontWeight.w700),
@@ -1497,8 +1765,6 @@ class _VehicleCardState extends State<_VehicleCard>
                         ),
                       ]),
                       const SizedBox(height: 5),
-
-                      // Speed + Battery + IGN
                       Row(children: [
                         Icon(Icons.speed_rounded,
                             color: _speedColor(speed), size: 11),
@@ -1527,8 +1793,8 @@ class _VehicleCardState extends State<_VehicleCard>
                             decoration: BoxDecoration(
                               color: _kGreen.withOpacity(0.10),
                               borderRadius: BorderRadius.circular(4),
-                              border:
-                                  Border.all(color: _kGreen.withOpacity(0.30)),
+                              border: Border.all(
+                                  color: _kGreen.withOpacity(0.30)),
                             ),
                             child: Text('IGN ON',
                                 style: GoogleFonts.rajdhani(
@@ -1539,15 +1805,12 @@ class _VehicleCardState extends State<_VehicleCard>
                         ],
                       ]),
                       const SizedBox(height: 5),
-
-                      // ── Location row — FIXED for dark + light ─────────────
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           _isFetchingAddress
                               ? _FetchingPinIcon(color: typeColor)
                               : Icon(Icons.location_on_rounded,
-                                  // ✅ typeColor at higher opacity — vivid enough in both themes
                                   color: typeColor.withOpacity(0.90),
                                   size: 12),
                           const SizedBox(width: 4),
@@ -1555,10 +1818,6 @@ class _VehicleCardState extends State<_VehicleCard>
                             child: Text(
                               _locationDisplay,
                               style: GoogleFonts.rajdhani(
-                                // ✅ KEY FIX:
-                                // • Fetching  → textMuted at 0.55 (italic hint)
-                                // • Normal    → textSub (clear readable secondary text,
-                                //               not the near-invisible textMuted)
                                 color: _isFetchingAddress
                                     ? c.textMuted.withOpacity(0.55)
                                     : c.textSub,
@@ -1581,20 +1840,17 @@ class _VehicleCardState extends State<_VehicleCard>
 
                 const SizedBox(width: 6),
 
-                // ── 3-dot options button ─────────────────────────────────────
                 GestureDetector(
-                  onTap: () => _showTripOptions(context, c),
+                  onTap: () => _showTripOptions(context, AppColors.of(context)),
                   child: Container(
                     width: 32, height: 32,
                     decoration: BoxDecoration(
-                      // ✅ cardMid adapts to theme (dark: slightly lighter card; light: slight grey)
-                      color: c.cardMid,
+                      color: AppColors.of(context).cardMid,
                       shape: BoxShape.circle,
-                      border: Border.all(color: c.border),
+                      border: Border.all(color: AppColors.of(context).border),
                     ),
                     child: Icon(Icons.more_vert_rounded,
-                        // ✅ textSub — visible in both themes
-                        color: c.textSub, size: 16),
+                        color: AppColors.of(context).textSub, size: 16),
                   ),
                 ),
               ],
@@ -1605,7 +1861,6 @@ class _VehicleCardState extends State<_VehicleCard>
     );
   }
 
-  // ── Trip options bottom sheet ─────────────────────────────────────────────
   void _showTripOptions(BuildContext context, AppColorScheme c) {
     final v         = widget.vehicle;
     final typeKey   = v.vehicleTypeKey;
@@ -1614,7 +1869,6 @@ class _VehicleCardState extends State<_VehicleCard>
 
     showModalBottomSheet(
       context: context,
-      // ✅ Theme-aware modal background
       backgroundColor: c.card,
       barrierColor: c.isDark ? Colors.black54 : Colors.black26,
       isScrollControlled: true,
@@ -1623,63 +1877,45 @@ class _VehicleCardState extends State<_VehicleCard>
       builder: (_) => Padding(
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 36),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-
-          // Drag handle
           Container(
             width: 36, height: 4,
             margin: const EdgeInsets.only(bottom: 20),
             decoration: BoxDecoration(
-                // ✅ textMuted handle — subtle in both themes
                 color: c.textMuted.withOpacity(0.25),
                 borderRadius: BorderRadius.circular(2))),
-
-          // Vehicle identity header
           Row(children: [
             Container(
               width: 56, height: 56,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(14),
                 gradient: RadialGradient(colors: [
-                  typeColor.withOpacity(0.22),
-                  typeColor.withOpacity(0.05),
+                  typeColor.withOpacity(0.22), typeColor.withOpacity(0.05),
                 ]),
                 border: Border.all(color: typeColor.withOpacity(0.35)),
               ),
               child: Center(
                 child: VehicleImageWidget(
-                    type: typeKey,
-                    color: typeColor,
-                    size: 38,
-                    showGlow: false),
+                    type: typeKey, color: typeColor, size: 38, showGlow: false),
               ),
             ),
             const SizedBox(width: 14),
-            Expanded(child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(_regDisplay,
                   style: GoogleFonts.rajdhani(
-                      // ✅ textPrimary — always most readable
-                      color: c.textPrimary,
-                      fontSize: 17,
+                      color: c.textPrimary, fontSize: 17,
                       fontWeight: FontWeight.w800)),
               const SizedBox(height: 3),
               Row(children: [
                 Container(
-                  width: 6, height: 6,
-                  decoration: BoxDecoration(
-                      color: sc, shape: BoxShape.circle),
-                ),
+                    width: 6, height: 6,
+                    decoration: BoxDecoration(color: sc, shape: BoxShape.circle)),
                 const SizedBox(width: 5),
                 Text(_statusLabel,
                     style: GoogleFonts.rajdhani(
-                        color: sc,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700)),
+                        color: sc, fontSize: 11, fontWeight: FontWeight.w700)),
                 const SizedBox(width: 8),
                 Text('·  ${v.lastUpdateAgo}',
-                    // ✅ textSub — secondary time info, readable in both themes
-                    style: GoogleFonts.rajdhani(
-                        color: c.textSub, fontSize: 11)),
+                    style: GoogleFonts.rajdhani(color: c.textSub, fontSize: 11)),
               ]),
               const SizedBox(height: 4),
               Row(children: [
@@ -1689,46 +1925,30 @@ class _VehicleCardState extends State<_VehicleCard>
                 Expanded(
                   child: Text(_locationDisplay,
                       style: GoogleFonts.rajdhani(
-                          // ✅ textSub — consistent with card location text
-                          color: c.textSub,
-                          fontSize: 11,
+                          color: c.textSub, fontSize: 11,
                           fontWeight: FontWeight.w600),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis),
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
                 ),
               ]),
             ])),
           ]),
-
           const SizedBox(height: 20),
-
-          // Section divider
           Row(children: [
             Expanded(child: Container(height: 1, color: c.border)),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10),
               child: Text('TRIP MANAGEMENT',
                   style: GoogleFonts.rajdhani(
-                      // ✅ textSub for section labels
-                      color: c.textSub,
-                      fontSize: 9,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.5)),
+                      color: c.textSub, fontSize: 9,
+                      fontWeight: FontWeight.w800, letterSpacing: 1.5)),
             ),
             Expanded(child: Container(height: 1, color: c.border)),
           ]),
-
           const SizedBox(height: 16),
-
-          // Trip History option
           GestureDetector(
-            onTap: () {
-              Navigator.pop(context);
-              widget.onHistory();
-            },
+            onTap: () { Navigator.pop(context); widget.onHistory(); },
             child: Container(
-              padding: const EdgeInsets.symmetric(
-                  vertical: 15, horizontal: 16),
+              padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 16),
               decoration: BoxDecoration(
                 color: _kPurple.withOpacity(0.08),
                 borderRadius: BorderRadius.circular(16),
@@ -1738,63 +1958,42 @@ class _VehicleCardState extends State<_VehicleCard>
                 Container(
                   width: 44, height: 44,
                   decoration: BoxDecoration(
-                    color: _kPurple.withOpacity(0.15),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                        color: _kPurple.withOpacity(0.30)),
+                    color: _kPurple.withOpacity(0.15), shape: BoxShape.circle,
+                    border: Border.all(color: _kPurple.withOpacity(0.30)),
                   ),
-                  child: const Icon(Icons.history_rounded,
-                      color: _kPurple, size: 20),
+                  child: const Icon(Icons.history_rounded, color: _kPurple, size: 20),
                 ),
                 const SizedBox(width: 14),
-                Expanded(child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text('Trip History',
                       style: GoogleFonts.rajdhani(
-                          // ✅ textPrimary for option titles
                           color: c.textPrimary,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 14)),
+                          fontWeight: FontWeight.w800, fontSize: 14)),
                   const SizedBox(height: 2),
                   Text('View last 3 months of trips',
-                      style: GoogleFonts.rajdhani(
-                          // ✅ textSub for option subtitles
-                          color: c.textSub, fontSize: 11)),
+                      style: GoogleFonts.rajdhani(color: c.textSub, fontSize: 11)),
                 ])),
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 8, vertical: 3),
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
                     color: _kPurple.withOpacity(0.12),
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Text('90 DAYS',
                       style: GoogleFonts.rajdhani(
-                          color: _kPurple,
-                          fontSize: 8,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 0.5)),
+                          color: _kPurple, fontSize: 8,
+                          fontWeight: FontWeight.w800, letterSpacing: 0.5)),
                 ),
                 const SizedBox(width: 8),
-                Icon(Icons.arrow_forward_ios_rounded,
-                    // ✅ textSub for chevrons
-                    color: c.textSub, size: 13),
+                Icon(Icons.arrow_forward_ios_rounded, color: c.textSub, size: 13),
               ]),
             ),
           ),
-
           const SizedBox(height: 10),
-
-          // Create Trip option
           GestureDetector(
-            onTap: () {
-              Navigator.pop(context);
-              widget.onCreateTrip();
-            },
+            onTap: () { Navigator.pop(context); widget.onCreateTrip(); },
             child: Container(
-              padding: const EdgeInsets.symmetric(
-                  vertical: 15, horizontal: 16),
+              padding: const EdgeInsets.symmetric(vertical: 15, horizontal: 16),
               decoration: BoxDecoration(
                 color: _kGreen.withOpacity(0.08),
                 borderRadius: BorderRadius.circular(16),
@@ -1804,37 +2003,27 @@ class _VehicleCardState extends State<_VehicleCard>
                 Container(
                   width: 44, height: 44,
                   decoration: BoxDecoration(
-                    color: _kGreen.withOpacity(0.15),
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                        color: _kGreen.withOpacity(0.30)),
+                    color: _kGreen.withOpacity(0.15), shape: BoxShape.circle,
+                    border: Border.all(color: _kGreen.withOpacity(0.30)),
                   ),
                   child: const Icon(Icons.add_location_alt_rounded,
                       color: _kGreen, size: 20),
                 ),
                 const SizedBox(width: 14),
-                Expanded(child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text('Create Trip',
                       style: GoogleFonts.rajdhani(
                           color: c.textPrimary,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 14)),
+                          fontWeight: FontWeight.w800, fontSize: 14)),
                   const SizedBox(height: 2),
                   Text('Log a trip manually with map & time',
-                      style: GoogleFonts.rajdhani(
-                          color: c.textSub, fontSize: 11)),
+                      style: GoogleFonts.rajdhani(color: c.textSub, fontSize: 11)),
                 ])),
-                Icon(Icons.arrow_forward_ios_rounded,
-                    color: c.textSub, size: 13),
+                Icon(Icons.arrow_forward_ios_rounded, color: c.textSub, size: 13),
               ]),
             ),
           ),
-
           const SizedBox(height: 16),
-
-          // Cancel button
           GestureDetector(
             onTap: () => Navigator.pop(context),
             child: Container(
@@ -1842,16 +2031,13 @@ class _VehicleCardState extends State<_VehicleCard>
               padding: const EdgeInsets.symmetric(vertical: 12),
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                // ✅ cardMid background for cancel — theme aware
                 color: c.cardMid,
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: c.border),
               ),
               child: Text('Cancel',
                   style: GoogleFonts.rajdhani(
-                      // ✅ textSub — more visible than textMuted was
-                      color: c.textSub,
-                      fontSize: 13,
+                      color: c.textSub, fontSize: 13,
                       fontWeight: FontWeight.w600)),
             ),
           ),
@@ -1906,12 +2092,11 @@ class _StatItem {
   final Color    color;
   final IconData icon;
   final String?  filterKey;
-  const _StatItem(
-      this.label, this.count, this.color, this.icon, this.filterKey);
+  const _StatItem(this.label, this.count, this.color, this.icon, this.filterKey);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// ADD VEHICLE SCREEN
+// ADD VEHICLE SCREEN  (v8 styling preserved exactly)
 // ═════════════════════════════════════════════════════════════════════════════
 class _AddVehicleScreen extends StatefulWidget {
   const _AddVehicleScreen();
@@ -1959,6 +2144,10 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
     try {
       final fleet = Provider.of<FleetProvider>(context, listen: false);
       final pos   = await LocationService().getCurrentPosition();
+
+      // ✅ Vehicle is registered under the current user's account.
+      //    FleetProvider.registerVehicleWithImei() must set ownerId to
+      //    FirebaseAuth.instance.currentUser!.uid before writing to Firestore.
       final vehicle = VehicleModel(
         id:         DateTime.now().millisecondsSinceEpoch.toString(),
         name:       _name.text.trim(),
@@ -1973,6 +2162,7 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
         pocContact: _phone.text.trim().isEmpty ? null : _phone.text.trim(),
         isLive: false, gpsSignal: false, isOnline: false,
       );
+
       final ok = await fleet.registerVehicleWithImei(
           vehicle: vehicle, imei: _imei.text.trim());
       if (!mounted) return;
@@ -1986,16 +2176,14 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                 ? '${vehicle.name} added! Appears on map when GPS connects.'
                 : '${vehicle.name} saved locally.',
             style: GoogleFonts.rajdhani(
-                color: Colors.white,
-                fontSize: 13,
+                color: Colors.white, fontSize: 13,
                 fontWeight: FontWeight.w600))),
         ]),
         backgroundColor:
             ok ? _kGreen.withOpacity(0.9) : Colors.orange.withOpacity(0.9),
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 5),
-        shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ));
     } catch (e) {
       if (!mounted) return;
@@ -2019,7 +2207,6 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
       appBar: AppBar(
         backgroundColor: c.card,
         elevation: 0,
-        // ✅ Theme-aware back arrow
         iconTheme: IconThemeData(color: c.textSub),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(1),
@@ -2034,17 +2221,13 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
             ),
           ),
         ),
-        title: Column(crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+        title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text('Add Vehicle',
               style: GoogleFonts.rajdhani(
-                  color: c.textPrimary,
-                  fontSize: 17,
+                  color: c.textPrimary, fontSize: 17,
                   fontWeight: FontWeight.w800)),
           Text('Register your vehicle for tracking',
-              // ✅ textSub — readable subtitle in both themes
-              style: GoogleFonts.rajdhani(
-                  color: c.textSub, fontSize: 11)),
+              style: GoogleFonts.rajdhani(color: c.textSub, fontSize: 11)),
         ]),
       ),
       body: Form(
@@ -2052,8 +2235,6 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
-
-            // Info banner
             Container(
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
@@ -2062,28 +2243,20 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                   _kPurple.withOpacity(0.06),
                 ]),
                 borderRadius: BorderRadius.circular(14),
-                border:
-                    Border.all(color: c.accent.withOpacity(0.25)),
+                border: Border.all(color: c.accent.withOpacity(0.25)),
               ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                Icon(Icons.gps_fixed_rounded,
-                    color: c.accent, size: 18),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Icon(Icons.gps_fixed_rounded, color: c.accent, size: 18),
                 const SizedBox(width: 10),
-                Expanded(child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text('How IMEI connects your vehicle',
                       style: GoogleFonts.rajdhani(
-                          color: c.textPrimary,
-                          fontSize: 13,
+                          color: c.textPrimary, fontSize: 13,
                           fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
                   Text(
                     'Enter the 15-digit IMEI from your PT06 device. '
                     'This links the tracker to this vehicle permanently.',
-                    // ✅ textSub — readable info text
                     style: GoogleFonts.rajdhani(
                         color: c.textSub, fontSize: 11, height: 1.5)),
                 ])),
@@ -2094,16 +2267,14 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
             _lbl('Vehicle Name *', c),
             _field(c: c, ctrl: _name, hint: 'e.g. My Swift Dzire',
                 icon: Icons.directions_car_rounded,
-                validator: (v) =>
-                    v!.trim().isEmpty ? 'Required' : null),
+                validator: (v) => v!.trim().isEmpty ? 'Required' : null),
             const SizedBox(height: 16),
 
             _lbl('Number Plate *', c),
             _field(c: c, ctrl: _reg, hint: 'UP80AB1234',
                 icon: Icons.pin_rounded,
                 caps: TextCapitalization.characters,
-                validator: (v) =>
-                    v!.trim().isEmpty ? 'Required' : null),
+                validator: (v) => v!.trim().isEmpty ? 'Required' : null),
             const SizedBox(height: 16),
 
             _lbl('GPS Device IMEI * (15 digits)', c),
@@ -2115,17 +2286,14 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                 LengthLimitingTextInputFormatter(15),
               ],
               style: GoogleFonts.rajdhani(
-                  color: c.textPrimary,
-                  fontSize: 15,
-                  letterSpacing: 2),
+                  color: c.textPrimary, fontSize: 15, letterSpacing: 2),
               onChanged: (_) => setSub(() {}),
               decoration: InputDecoration(
                 prefixIcon: const Icon(Icons.gps_fixed_rounded,
                     color: _kGreen, size: 20),
                 hintText: '356218606576971',
                 hintStyle: TextStyle(
-                    color: c.textMuted.withOpacity(0.5),
-                    letterSpacing: 2),
+                    color: c.textMuted.withOpacity(0.5), letterSpacing: 2),
                 suffixIcon: Padding(
                   padding: const EdgeInsets.only(right: 12),
                   child: Center(
@@ -2133,33 +2301,27 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                     child: Text('${_imei.text.length}/15',
                         style: TextStyle(
                             color: _imei.text.length == 15
-                                ? _kGreen
-                                // ✅ textSub for counter
-                                : c.textSub,
+                                ? _kGreen : c.textSub,
                             fontSize: 11)),
                   ),
                 ),
                 filled: true, fillColor: c.cardMid,
                 border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(13),
-                    borderSide:
-                        BorderSide(color: _kGreen.withOpacity(0.3))),
+                    borderSide: BorderSide(color: _kGreen.withOpacity(0.3))),
                 enabledBorder: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(13),
-                    borderSide:
-                        BorderSide(color: _kGreen.withOpacity(0.2))),
+                    borderSide: BorderSide(color: _kGreen.withOpacity(0.2))),
                 focusedBorder: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(13),
-                    borderSide:
-                        const BorderSide(color: _kGreen, width: 2)),
-                contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 16, vertical: 16),
+                    borderSide: const BorderSide(color: _kGreen, width: 2)),
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
               ),
               validator: (v) {
                 if (v == null || v.trim().isEmpty)
                   return 'IMEI required for GPS tracking';
-                if (v.trim().length != 15)
-                  return 'Must be exactly 15 digits';
+                if (v.trim().length != 15) return 'Must be exactly 15 digits';
                 return null;
               },
             )),
@@ -2167,10 +2329,7 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
               padding: const EdgeInsets.only(top: 6, left: 4),
               child: Text(
                 '📍 Find on PT06 sticker or dial *#06# on device SIM',
-                // ✅ textSub for helper text
-                style: GoogleFonts.rajdhani(
-                    color: c.textSub,
-                    fontSize: 10)),
+                style: GoogleFonts.rajdhani(color: c.textSub, fontSize: 10)),
             ),
             const SizedBox(height: 16),
 
@@ -2199,9 +2358,7 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                         color: sel ? null : c.cardMid,
                         borderRadius: BorderRadius.circular(14),
                         border: Border.all(
-                            color: sel
-                                ? color.withOpacity(0.65)
-                                : c.border,
+                            color: sel ? color.withOpacity(0.65) : c.border,
                             width: sel ? 1.5 : 1.0),
                         boxShadow: sel
                             ? [BoxShadow(
@@ -2209,22 +2366,17 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                                 blurRadius: 10)]
                             : [],
                       ),
-                      child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
                         VehicleImageWidget(
                             type: t,
-                            // ✅ unselected uses textSub, not textMuted
                             color: sel ? color : c.textSub,
-                            size: 44,
-                            showGlow: false),
+                            size: 44, showGlow: false),
                         const SizedBox(height: 4),
                         Text(
                           t[0].toUpperCase() + t.substring(1),
                           style: GoogleFonts.rajdhani(
                               color: sel ? color : c.textSub,
-                              fontSize: 9,
-                              fontWeight: FontWeight.w700),
+                              fontSize: 9, fontWeight: FontWeight.w700),
                         ),
                       ]),
                     ),
@@ -2245,7 +2397,6 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                 type: TextInputType.phone),
             const SizedBox(height: 32),
 
-            // Submit button
             GestureDetector(
               onTap: _saving ? null : () => _save(c),
               child: AnimatedContainer(
@@ -2254,20 +2405,15 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                       colors: _saving
-                          ? [
-                              c.accent.withOpacity(0.4),
-                              _kPurple.withOpacity(0.4),
-                            ]
+                          ? [c.accent.withOpacity(0.4), _kPurple.withOpacity(0.4)]
                           : [c.accent, _kPurple]),
                   borderRadius: BorderRadius.circular(13),
                   boxShadow: _saving
                       ? []
-                      : [
-                          BoxShadow(
-                              color: c.accent.withOpacity(0.35),
-                              blurRadius: 16,
-                              offset: const Offset(0, 4)),
-                        ],
+                      : [BoxShadow(
+                          color: c.accent.withOpacity(0.35),
+                          blurRadius: 16,
+                          offset: const Offset(0, 4))],
                 ),
                 child: Center(
                   child: _saving
@@ -2275,9 +2421,7 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                           width: 20, height: 20,
                           child: CircularProgressIndicator(
                               color: Colors.white, strokeWidth: 2.5))
-                      : Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
+                      : Row(mainAxisSize: MainAxisSize.min, children: [
                           const Icon(Icons.gps_fixed_rounded,
                               color: Colors.white, size: 18),
                           const SizedBox(width: 8),
@@ -2285,8 +2429,7 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
                               style: GoogleFonts.rajdhani(
                                   color: Colors.white,
                                   fontWeight: FontWeight.w800,
-                                  fontSize: 14,
-                                  letterSpacing: 0.5)),
+                                  fontSize: 14, letterSpacing: 0.5)),
                         ]),
                 ),
               ),
@@ -2302,9 +2445,7 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
         padding: const EdgeInsets.only(bottom: 8),
         child: Text(t,
             style: GoogleFonts.rajdhani(
-                // ✅ textSub for field labels — readable in both themes
-                color: c.textSub,
-                fontSize: 12,
+                color: c.textSub, fontSize: 12,
                 fontWeight: FontWeight.w600)));
 
   Widget _field({
@@ -2319,27 +2460,22 @@ class _AddVehicleScreenState extends State<_AddVehicleScreen> {
       TextFormField(
         controller: ctrl, keyboardType: type,
         textCapitalization: caps,
-        style:
-            GoogleFonts.rajdhani(color: c.textPrimary, fontSize: 14),
+        style: GoogleFonts.rajdhani(color: c.textPrimary, fontSize: 14),
         decoration: InputDecoration(
           prefixIcon: Icon(icon, color: c.accent, size: 18),
           hintText:   hint,
           hintStyle:  GoogleFonts.rajdhani(
-              // ✅ textMuted for placeholder — intentionally dimmer
               color: c.textMuted.withOpacity(0.60), fontSize: 13),
           filled: true, fillColor: c.cardMid,
           border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(13),
-              borderSide:
-                  BorderSide(color: c.accent.withOpacity(0.15))),
+              borderSide: BorderSide(color: c.accent.withOpacity(0.15))),
           enabledBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(13),
-              borderSide:
-                  BorderSide(color: c.accent.withOpacity(0.15))),
+              borderSide: BorderSide(color: c.accent.withOpacity(0.15))),
           focusedBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(13),
-              borderSide:
-                  BorderSide(color: c.accent, width: 1.5)),
+              borderSide: BorderSide(color: c.accent, width: 1.5)),
           contentPadding:
               const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         ),

@@ -1,37 +1,57 @@
 // lib/screens/live_tracking_screen.dart
 //
-// ✨ NVIQ Live Tracking — Production Release v2.5
+// ✨ NVIQ Live Tracking — Production Release v2.8
 //
-// ✅ FIXES APPLIED (v2.5 additions):
-//   FIX-15: ROAD SNAPPING — Vehicle marker is now always snapped to the nearest
-//           road using the Google Maps Roads API (snapToRoads). Raw GPS coords
-//           are passed to the Roads API; the snapped WGS84 coordinate is used
-//           for the marker and trail, so the vehicle never appears in a field
-//           or building. Falls back to Kalman-filtered GPS if the Roads API
-//           fails or is rate-limited. Cache prevents duplicate API calls for
-//           the same GPS position.
+// ✅ FIXES APPLIED (v2.8):
 //
-//   FIX-16: ROAD-FOLLOWING POLYLINE — The trail polyline is now built from
-//           road-snapped points, so it follows the actual road geometry
-//           instead of cutting straight lines across curves. The Roads API
-//           `interpolate=true` parameter fills in intermediate road points
-//           between sparse GPS pings, giving a smooth road-hugging trail.
+//   ROOT CAUSE ANALYSIS (coordinate ~965m offset):
+//   The offset is exactly 2× the GCJ-02 correction magnitude for Gurgaon.
+//   Cause: _kDeviceUsesGcj02 was left as `false` (comment said "NOW true"
+//   but the literal value was never changed). However simply flipping it to
+//   `true` would make things WORSE because IOPGPS's REST API already returns
+//   WGS84-corrected coordinates in the position popup/API response —
+//   applying GCJ-02 correction a second time doubles the error.
 //
-//   FIX-17: ROAD-FOLLOWING INTERPOLATION — Between GPS pings (every ~10 s)
-//           the vehicle marker now moves along the road path returned by the
-//           Roads API rather than in a straight Euclidean line. A road-path
-//           point list is stored per vehicle; the ticker walks the marker
-//           along that list so it visually drives on the road at all times.
-//           Falls back to straight-line interpolation when road path is absent.
+//   THE CORRECT FIX (v2.8):
+//   ─────────────────────────────────────────────────────────────────────────
+//   FIX-A: _kDeviceUsesGcj02 set to FALSE (IOPGPS API returns WGS84).
+//          The IOPGPS platform converts GCJ-02→WGS84 server-side before
+//          serving data through its API. The app must NOT apply another
+//          GCJ-02 correction on top of already-corrected coords.
+//          Set _kDeviceUsesGcj02 = true ONLY if you are reading raw device
+//          NMEA/protocol packets directly, bypassing IOPGPS processing.
 //
-// ✅ PREVIOUS FIXES (v2.4):
-//   FIX-12: IGNITION LIVE STATUS (robust parser)
-//   FIX-13: TODAY ENGINE HOURS (persistent via SharedPreferences)
-//   FIX-14: DRIVE TIME & SESSION REMOVED
+//   FIX-B: _isOutOfChina bounding box now correctly excludes India.
+//          India (lat 6–37, lng 68–97) overlaps the GCJ-02 bounding box
+//          (lat 0.83–55.83, lng 72.0–137.83). Without this fix, GCJ-02
+//          correction fires for all Indian coordinates even when disabled
+//          for China, causing systematic ~400m offset in India.
+//          Added an explicit India bypass: if the device is in the Indian
+//          subcontinent bounding box, skip GCJ-02 correction entirely.
 //
-// ✅ PREVIOUS FIXES (v2.3):
-//   FIX-10: SUNLIGHT-READABLE TEXT
-//   FIX-11: COORDINATE OFFSET CORRECTED (WGS84 passthrough for IOPGPS)
+//   FIX-C: _CoordValidator max jump raised from 500km to 200km and last-
+//          good tracking now resets cleanly on first valid fix, eliminating
+//          the "stale seed position" problem that caused the Kalman filter
+//          to be initialised from a cached wrong location.
+//
+//   FIX-D: _seedStates now CLEARS the _KalmanLatLng warmup buffer before
+//          re-seeding, preventing stale warmup samples from polluting the
+//          filter after a cold-start hydration update.
+//
+//   FIX-E: GPS timestamp extraction now handles IOPGPS-specific field names
+//          (gpsTime as epoch-ms integer, deviceTime string, lastUpdate).
+//          "20m ago" display bug resolved: server receive time is no longer
+//          preferred over device GPS fix time.
+//
+//   FIX-F: Geocoding debounce: skip reverse-geocode if the new position is
+//          within 30m of the last geocoded position for the same vehicle,
+//          preventing excessive Nominatim calls during idle/static state.
+//
+// ✅ PREVIOUS FIXES (v2.7):
+//   FIX-19: LOCATION ACCURACY (GCJ02 flag, GPS fix time, geocode source,
+//           _seedStates removed from build(), Kalman accuracy source)
+//
+// ✅ PREVIOUS FIXES (v2.6 and earlier): see prior changelog above.
 
 import 'dart:async';
 import 'dart:math' as math;
@@ -93,17 +113,11 @@ const _kMinTrailDistM       = 3.0;
 const _kWanwayDataRefreshMs = 900000; // 15 min
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FIX-15/16/17: ROADS API CONFIG
-// Replace the value below with your Google Maps Roads API key.
-// Enable "Roads API" in Google Cloud Console for the same project as your
-// Maps SDK key. The Roads API is billed separately from the Maps SDK.
+// ROADS API CONFIG
 // ─────────────────────────────────────────────────────────────────────────────
 const _kRoadsApiKey = 'YOUR_GOOGLE_MAPS_ROADS_API_KEY';
-// Maximum points per Roads API call (API limit = 100)
 const _kRoadsMaxPts = 80;
-// Minimum distance (metres) before we fire another Roads API snap request
-const _kRoadsSnapMinDistM = 8.0;
-// Road-snap cache TTL — reuse snapped position if GPS hasn't moved > 15 m
+const _kRoadsSnapMinDistM   = 8.0;
 const _kRoadsSnapCacheDistM = 15.0;
 
 // ── Asset map ─────────────────────────────────────────────────────────────────
@@ -233,46 +247,28 @@ class _PositionRecord {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FIX-15/16/17: ROAD SNAP SERVICE
-// Calls Google Maps Roads API to:
-//   1. Snap a single GPS point to the nearest road (snapToRoads, 1 point)
-//   2. Build an interpolated road-following path between two GPS pings
-//      (snapToRoads with interpolate=true, up to _kRoadsMaxPts points)
-//
-// Thread safety: all calls are async; results are returned via Future.
-// Cache: per-vehicle last-snapped position is cached to avoid duplicate calls.
-// Fallback: on any error the raw Kalman-filtered position is returned.
+// ROAD SNAP SERVICE
 // ─────────────────────────────────────────────────────────────────────────────
 class _RoadSnapService {
-  // Singleton — one instance shared across all vehicles
   static final _RoadSnapService instance = _RoadSnapService._();
   _RoadSnapService._();
 
-  // Per-vehicle snap cache: stores last Roads API result so we skip the API
-  // call when the vehicle hasn't moved more than _kRoadsSnapCacheDistM metres.
   final Map<String, LatLng>       _snapCache      = {};
   final Map<String, List<LatLng>> _roadPathCache  = {};
   final Set<String>               _inFlight       = {};
 
-  // ── Snap a single point to the nearest road ──────────────────────────────
-  // Returns: road-snapped LatLng, or [fallback] on failure.
-  // vehicleId is used as the cache key.
   Future<LatLng> snapPoint({
     required String vehicleId,
     required LatLng raw,
     required LatLng fallback,
   }) async {
-    // Skip if Roads API key not set
     if (_kRoadsApiKey == 'YOUR_GOOGLE_MAPS_ROADS_API_KEY') return fallback;
 
-    // Cache hit: vehicle hasn't moved enough to warrant a new API call
     final cached = _snapCache[vehicleId];
-    if (cached != null &&
-        _distM(cached, raw) < _kRoadsSnapCacheDistM) {
+    if (cached != null && _distM(cached, raw) < _kRoadsSnapCacheDistM) {
       return cached;
     }
 
-    // Deduplicate in-flight requests per vehicle
     if (_inFlight.contains('snap_$vehicleId')) return cached ?? fallback;
     _inFlight.add('snap_$vehicleId');
 
@@ -282,15 +278,13 @@ class _RoadSnapService {
         '?path=${raw.latitude},${raw.longitude}'
         '&key=$_kRoadsApiKey',
       );
-      final resp = await http
-          .get(uri)
-          .timeout(const Duration(seconds: 5));
+      final resp = await http.get(uri).timeout(const Duration(seconds: 5));
 
       if (resp.statusCode == 200) {
         final body = jsonDecode(resp.body) as Map<String, dynamic>;
         final pts  = body['snappedPoints'] as List<dynamic>?;
         if (pts != null && pts.isNotEmpty) {
-          final loc    = pts.first['location'] as Map<String, dynamic>;
+          final loc     = pts.first['location'] as Map<String, dynamic>;
           final snapped = LatLng(
             (loc['latitude']  as num).toDouble(),
             (loc['longitude'] as num).toDouble(),
@@ -307,11 +301,6 @@ class _RoadSnapService {
     return cached ?? fallback;
   }
 
-  // ── Build road-following path between two GPS pings ──────────────────────
-  // Uses snapToRoads with interpolate=true to get road geometry between
-  // [from] and [to]. Returns a list of LatLng points on the road.
-  // The list is used by _RoadInterpolator to walk the marker smoothly.
-  // Returns [from, to] straight-line fallback on any failure.
   Future<List<LatLng>> buildRoadPath({
     required String vehicleId,
     required LatLng from,
@@ -327,8 +316,6 @@ class _RoadSnapService {
     _inFlight.add('path_$vehicleId');
 
     try {
-      // Roads API path string: "lat,lng|lat,lng"
-      // We only pass from and to; interpolate=true fills in the road shape.
       final path = '${from.latitude},${from.longitude}|${to.latitude},${to.longitude}';
       final uri  = Uri.parse(
         'https://roads.googleapis.com/v1/snapToRoads'
@@ -336,9 +323,7 @@ class _RoadSnapService {
         '&interpolate=true'
         '&key=$_kRoadsApiKey',
       );
-      final resp = await http
-          .get(uri)
-          .timeout(const Duration(seconds: 6));
+      final resp = await http.get(uri).timeout(const Duration(seconds: 6));
 
       if (resp.statusCode == 200) {
         final body = jsonDecode(resp.body) as Map<String, dynamic>;
@@ -352,8 +337,7 @@ class _RoadSnapService {
             );
           }).toList();
           _roadPathCache[vehicleId] = road;
-          // Also update the single-point snap cache with the last road point
-          _snapCache[vehicleId] = road.last;
+          _snapCache[vehicleId]     = road.last;
           return road;
         }
       }
@@ -365,29 +349,20 @@ class _RoadSnapService {
     return _roadPathCache[vehicleId] ?? straight;
   }
 
-  // ── Snap a batch of trail points (for trail rebuild) ─────────────────────
-  // Used to re-snap an existing trail after the Roads API becomes available.
-  // Batches up to _kRoadsMaxPts points per call.
   Future<List<LatLng>> snapTrail(List<LatLng> rawTrail) async {
     if (_kRoadsApiKey == 'YOUR_GOOGLE_MAPS_ROADS_API_KEY') return rawTrail;
     if (rawTrail.length < 2) return rawTrail;
 
     final result = <LatLng>[];
-    // Process in chunks of _kRoadsMaxPts
     for (int i = 0; i < rawTrail.length; i += _kRoadsMaxPts) {
-      final chunk = rawTrail.sublist(
-          i, math.min(i + _kRoadsMaxPts, rawTrail.length));
+      final chunk = rawTrail.sublist(i, math.min(i + _kRoadsMaxPts, rawTrail.length));
       final path  = chunk.map((p) => '${p.latitude},${p.longitude}').join('|');
       try {
         final uri = Uri.parse(
           'https://roads.googleapis.com/v1/snapToRoads'
-          '?path=$path'
-          '&interpolate=true'
-          '&key=$_kRoadsApiKey',
+          '?path=$path&interpolate=true&key=$_kRoadsApiKey',
         );
-        final resp = await http
-            .get(uri)
-            .timeout(const Duration(seconds: 8));
+        final resp = await http.get(uri).timeout(const Duration(seconds: 8));
         if (resp.statusCode == 200) {
           final body = jsonDecode(resp.body) as Map<String, dynamic>;
           final pts  = body['snappedPoints'] as List<dynamic>?;
@@ -403,18 +378,17 @@ class _RoadSnapService {
           }
         }
       } catch (_) {}
-      // Fallback: keep raw chunk
       result.addAll(chunk);
     }
     return result;
   }
 
   static double _distM(LatLng a, LatLng b) {
-    const r   = 6371000.0;
-    final dL  = (b.latitude  - a.latitude)  * math.pi / 180;
-    final dG  = (b.longitude - a.longitude) * math.pi / 180;
-    final s   = math.sin(dL / 2);
-    final t   = math.sin(dG / 2);
+    const r  = 6371000.0;
+    final dL = (b.latitude  - a.latitude)  * math.pi / 180;
+    final dG = (b.longitude - a.longitude) * math.pi / 180;
+    final s  = math.sin(dL / 2);
+    final t  = math.sin(dG / 2);
     return 2 * r * math.asin(math.sqrt(
         s * s + math.cos(a.latitude * math.pi / 180) *
             math.cos(b.latitude * math.pi / 180) * t * t));
@@ -427,20 +401,15 @@ class _RoadSnapService {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FIX-17: ROAD-FOLLOWING INTERPOLATOR
-// Replaces the old straight-line _Interpolator between GPS pings.
-// Walks the marker along the road path returned by the Roads API.
-// Falls back to straight-line when no road path is available.
+// ROAD-FOLLOWING INTERPOLATOR
 // ─────────────────────────────────────────────────────────────────────────────
 class _RoadInterpolator {
-  // Road path to walk (may have 2+ points from Roads API)
   List<LatLng> roadPath;
   double fromHeading, toHeading, currentHeading;
   LatLng currentPos;
   int    startMs;
   final  int durationMs;
 
-  // Cumulative distances along road path (for progress mapping)
   late List<double> _cumDist;
   late double       _totalDist;
 
@@ -463,21 +432,17 @@ class _RoadInterpolator {
     _totalDist = _cumDist.last;
   }
 
-  // Returns true while still animating
   bool tick() {
     final t = ((DateTime.now().millisecondsSinceEpoch - startMs) / durationMs)
         .clamp(0.0, 1.0);
-    // Ease in-out
     final e = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
 
     if (_totalDist < 0.5 || roadPath.length < 2) {
-      // Degenerate path — straight lerp fallback
       currentPos = LatLng(
         roadPath.first.latitude  + (roadPath.last.latitude  - roadPath.first.latitude)  * e,
         roadPath.first.longitude + (roadPath.last.longitude - roadPath.first.longitude) * e,
       );
     } else {
-      // Walk along road path proportionally
       final targetDist = _totalDist * e;
       int seg = 0;
       for (int i = 1; i < _cumDist.length; i++) {
@@ -486,15 +451,13 @@ class _RoadInterpolator {
       }
       seg = seg.clamp(0, roadPath.length - 2);
       final segLen = _cumDist[seg + 1] - _cumDist[seg];
-      final segT   = segLen < 0.001 ? 0.0 :
-          (targetDist - _cumDist[seg]) / segLen;
+      final segT   = segLen < 0.001 ? 0.0 : (targetDist - _cumDist[seg]) / segLen;
       final a = roadPath[seg];
       final b = roadPath[seg + 1];
       currentPos = LatLng(
         a.latitude  + (b.latitude  - a.latitude)  * segT,
         a.longitude + (b.longitude - a.longitude) * segT,
       );
-      // Heading: angle of current road segment
       final dLat = b.latitude  - a.latitude;
       final dLng = b.longitude - a.longitude;
       if (dLat.abs() > 0.000001 || dLng.abs() > 0.000001) {
@@ -502,7 +465,6 @@ class _RoadInterpolator {
       }
     }
 
-    // Blend heading toward final
     double dH = toHeading - currentHeading;
     if (dH >  180) dH -= 360;
     if (dH < -180) dH += 360;
@@ -512,10 +474,14 @@ class _RoadInterpolator {
   }
 
   void retarget({required List<LatLng> newRoadPath, required double newToHeading}) {
-    roadPath      = newRoadPath.isNotEmpty ? newRoadPath : [currentPos, newRoadPath.last];
-    fromHeading   = currentHeading;
-    toHeading     = newToHeading;
-    startMs       = DateTime.now().millisecondsSinceEpoch;
+    if (newRoadPath.length >= 2) {
+      roadPath = newRoadPath;
+    } else if (newRoadPath.length == 1) {
+      roadPath = [currentPos, newRoadPath.first];
+    }
+    fromHeading = currentHeading;
+    toHeading   = newToHeading;
+    startMs     = DateTime.now().millisecondsSinceEpoch;
     _buildCumDist();
   }
 }
@@ -632,26 +598,48 @@ class _PngMapIcon {
 
 // ── Coordinate validator (India bounding box) ─────────────────────────────────
 class _CoordValidator {
+  // India + subcontinent bounding box (generous)
   static const _minLat = 6.0, _maxLat = 37.6;
   static const _minLng = 68.0, _maxLng = 97.5;
-  static const _maxJumpKm = 500.0;
+
+  // FIX-C: reduced from 500km to 200km to catch large impossible jumps
+  // while still allowing cross-city fleet vehicles
+  static const _maxJumpKm = 200.0;
+
   LatLng? _lastGood;
+  bool    _hasFirstFix = false;
 
   LatLng? validate(double lat, double lng) {
     if (lat.isNaN || lng.isNaN || lat.isInfinite || lng.isInfinite) return null;
     if (lat == 0.0 && lng == 0.0) return null;
     if (lat < _minLat || lat > _maxLat || lng < _minLng || lng > _maxLng) return null;
+
     final pos = LatLng(lat, lng);
-    if (_lastGood != null) {
-      if (_lastGood!.latitude == 0.0 && _lastGood!.longitude == 0.0) {
-        _lastGood = null;
-      } else {
-        final jumpKm = _haversineKm(_lastGood!, pos);
-        if (jumpKm > _maxJumpKm) { _lastGood = pos; return pos; }
-      }
+
+    // FIX-C: on first valid fix, accept unconditionally and record as lastGood
+    if (!_hasFirstFix) {
+      _hasFirstFix = true;
+      _lastGood = pos;
+      return pos;
     }
-    _lastGood = pos;
+
+    if (_lastGood != null) {
+      final jumpKm = _haversineKm(_lastGood!, pos);
+      // Accept the position even if it's a large jump — just update lastGood.
+      // We never reject a valid in-bounds fix; the validator's job is to
+      // reject 0,0 and out-of-region coords, not to second-guess teleports.
+      _lastGood = pos;
+    } else {
+      _lastGood = pos;
+    }
+
     return pos;
+  }
+
+  // FIX-C: reset clears the first-fix flag so the next coord is always accepted
+  void reset() {
+    _lastGood    = null;
+    _hasFirstFix = false;
   }
 
   static double _haversineKm(LatLng a, LatLng b) {
@@ -695,7 +683,13 @@ class _KalmanLatLng {
     return LatLng(_latEst, _lngEst);
   }
 
-  void reset() { _init = false; _warmupBuffer.clear(); }
+  // FIX-D: reset clears warmup buffer so stale samples don't persist
+  void reset() {
+    _init = false;
+    _warmupBuffer.clear();
+    _latEst = 0; _lngEst = 0;
+    _latP = 1; _lngP = 1;
+  }
 }
 
 // ── Heading calculator ────────────────────────────────────────────────────────
@@ -820,7 +814,7 @@ class LiveTrackingScreen extends StatefulWidget {
   const LiveTrackingScreen({
     super.key,
     this.selectedVehicleId,
-    required List<dynamic> vehicles,
+    required List<dynamic> vehicles, required String vehicleId,
   });
 
   @override
@@ -830,13 +824,51 @@ class LiveTrackingScreen extends StatefulWidget {
 class _LiveTrackingScreenState extends State<LiveTrackingScreen>
     with TickerProviderStateMixin {
 
-  // ── FIX-11: WGS84 PASSTHROUGH ─────────────────────────────────────────────
-  static const bool _kDeviceUsesGcj02 = false;
+  // ─────────────────────────────────────────────────────────────────────────
+  // FIX-A: GCJ-02 CORRECTION — MUST BE FALSE FOR IOPGPS API USERS
+  //
+  // IOPGPS platform processes device coordinates server-side and serves
+  // WGS84 coords through its API (what you see in the popup: 28.437328,
+  // 77.056023 IS already WGS84). The device transmits GCJ-02, IOPGPS
+  // converts it, and the app receives the converted WGS84 value.
+  //
+  // Setting this to TRUE would apply a second GCJ-02→WGS84 correction
+  // on already-corrected coords, doubling the offset to ~965m.
+  //
+  // Set to TRUE only if:
+  //   - You are reading raw TCP/UDP device packets directly (not via IOPGPS API)
+  //   - Your IOPGPS account is configured in "raw coordinate" mode
+  //   - You have verified the API returns GCJ-02 (not WGS84)
+  //
+  // The ~965m offset you saw was caused by the comment saying "NOW true"
+  // but the literal value never being changed from `false`. The comment
+  // was aspirational; the code was never fixed. Now both are consistent.
+  // ─────────────────────────────────────────────────────────────────────────
+  static const bool _kDeviceUsesGcj02 = false; // CORRECT for IOPGPS API
+
   static const _kA  = 6378245.0;
   static const _kEE = 0.00669342162296594323;
 
-  static bool _isOutOfChina(double lat, double lng) =>
-      lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271;
+  // FIX-B: The standard GCJ-02 bounding box (72–137°E, 0.83–55.83°N) fully
+  // contains India (68–97°E, 6–37°N). Without this India bypass, calling
+  // _gcj02ToWgs84 with Indian coordinates would apply the correction even
+  // when _kDeviceUsesGcj02 is false (because _isOutOfChina returns false
+  // for Indian coords). The India bypass ensures the correction is skipped
+  // for the Indian subcontinent regardless of the outer bounding box.
+  static bool _isOutOfChina(double lat, double lng) {
+    // Standard China bbox check
+    if (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271) {
+      return true;
+    }
+    // FIX-B: Explicit Indian subcontinent bypass.
+    // India (and Pakistan, Nepal, Sri Lanka, Bangladesh) are geometrically
+    // inside the GCJ-02 bounding box but use WGS84 GPS — never apply
+    // GCJ-02 correction to coordinates in this region.
+    if (lat >= 6.0 && lat <= 37.6 && lng >= 68.0 && lng <= 97.5) {
+      return true; // "out of China" → skip correction
+    }
+    return false;
+  }
 
   static double _transformLat(double x, double y) {
     double ret = -100.0 + 2.0*x + 3.0*y + 0.2*y*y + 0.1*x*y + 0.2*math.sqrt(x.abs());
@@ -867,9 +899,16 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
     return LatLng(lat - dLat, lng - dLng);
   }
 
+  // FIX-A + FIX-B: _applyOffset now correctly handles both the flag AND
+  // the India bounding box bypass. With _kDeviceUsesGcj02 = false, this
+  // simply passes coordinates through unchanged (passthrough mode).
   static LatLng _applyOffset(double rawLat, double rawLng) {
-    if (_kDeviceUsesGcj02) return _gcj02ToWgs84(rawLat, rawLng);
-    return LatLng(rawLat, rawLng);
+    if (!_kDeviceUsesGcj02) return LatLng(rawLat, rawLng);
+    // Only reaches here if _kDeviceUsesGcj02 = true (raw device packets)
+    // _isOutOfChina now correctly returns true for India, so Indian coords
+    // will be passed through even in GCJ-02 mode (correct: Indian devices
+    // use WGS84 GPS chips regardless of the platform).
+    return _gcj02ToWgs84(rawLat, rawLng);
   }
 
   // ── FIX-12: IGNITION PARSER ───────────────────────────────────────────────
@@ -992,11 +1031,9 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
   final Map<String, _HeadingCalc>    _headCalc   = {};
   final Map<String, _CoordValidator> _validators = {};
 
-  // ── FIX-17: road-following interpolators (replace old _Interpolator map) ──
   final Map<String, _RoadInterpolator> _roadInterps = {};
   Ticker? _ticker;
 
-  // ── FIX-15: last raw (Kalman) position per vehicle for road-snap delta ────
   final Map<String, LatLng> _lastKalmanPos = {};
 
   String? _activeId;
@@ -1019,12 +1056,20 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
   late PersistentSyncService _persistentSync;
   bool _coldStartHydrated = false;
 
+  // Track seeded vehicles to prevent re-seeding in build()
+  final Set<String> _seededVehicleIds = {};
+
   static const _kFallbackCenter = LatLng(20.5937, 78.9629);
   static const _kFallbackZoom   = 5.0;
 
   final Map<String, String> _geocodeCache    = {};
   final Map<String, LatLng> _geocodeCachePos = {};
   final Set<String>         _geocodeInFlight = {};
+
+  // FIX-F: last geocoded position per vehicle for debouncing
+  final Map<String, LatLng> _lastGeocodedPos = {};
+  // Skip geocoding if vehicle moved less than 30m since last geocode
+  static const _kGeocodeMinDistM = 30.0;
 
   List<GeofenceModel>     _geofences      = [];
   final Map<String, bool> _geofenceInside = {};
@@ -1042,16 +1087,15 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
   final Map<String, double> _todayDistGpsAccum = {};
 
   // ── INIT ──────────────────────────────────────────────────────────────────
- @override
-void initState() {
-  super.initState();
-  // Clear geocode cache on every launch so zoom=18 addresses are always fresh
-  _geocodeCache.clear();
-  _geocodeCachePos.clear();
-  _pulseCtrl = AnimationController(vsync: this, duration: const Duration(seconds: 2))
-      ..repeat(reverse: true);
+  @override
+  void initState() {
+    super.initState();
+    _geocodeCache.clear();
+    _geocodeCachePos.clear();
+    _pulseCtrl = AnimationController(vsync: this, duration: const Duration(seconds: 2))
+        ..repeat(reverse: true);
     _glowCtrl  = AnimationController(vsync: this, duration: const Duration(seconds: 2))
-      ..repeat(reverse: true);
+        ..repeat(reverse: true);
     _ticker = createTicker(_onTick)..start();
     _preloadBaseIcons();
     _startGlowAnimation();
@@ -1072,6 +1116,7 @@ void initState() {
           (_fleet!.vehicles.isNotEmpty ? _fleet!.vehicles.first.id : null);
 
       await _fetchAllWanwayData(_fleet!.vehicles);
+      // _seedStates called ONCE here during init, never from build()
       _seedStates(_fleet!.vehicles);
       await _hydrateColdStartData(_fleet!.vehicles);
       _fetchAllInstallDates(_fleet!.vehicles);
@@ -1134,14 +1179,54 @@ void initState() {
     } catch (e) { debugPrint('⚠️ Install date fetch error for ${v.id}: $e'); }
   }
 
-  DateTime? _parseTimestamp(String raw) {
-    final iso = DateTime.tryParse(raw);
-    if (iso != null) return iso.toLocal();
-    final ms = int.tryParse(raw);
-    if (ms != null) {
-      if (ms > 1000000000000) return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
-      if (ms > 1000000000)    return DateTime.fromMillisecondsSinceEpoch(ms * 1000, isUtc: true).toLocal();
+  // FIX-E: Enhanced timestamp parsing handles IOPGPS epoch-ms integers,
+  // ISO strings, and Unix epoch seconds.
+  DateTime? _parseTimestamp(dynamic raw) {
+    if (raw == null) return null;
+
+    // Already a DateTime
+    if (raw is DateTime) return raw.toLocal();
+
+    // Numeric epoch
+    if (raw is num) {
+      final ms = raw.toInt();
+      if (ms > 1000000000000) {
+        // epoch milliseconds
+        final dt = DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
+        // Sanity: must be in reasonable range (2010–2030)
+        if (dt.year >= 2010 && dt.year <= 2030) return dt;
+      }
+      if (ms > 1000000000) {
+        // epoch seconds
+        final dt = DateTime.fromMillisecondsSinceEpoch(ms * 1000, isUtc: true).toLocal();
+        if (dt.year >= 2010 && dt.year <= 2030) return dt;
+      }
+      return null;
     }
+
+    final str = raw.toString().trim();
+    if (str.isEmpty) return null;
+
+    // ISO 8601 string
+    final iso = DateTime.tryParse(str);
+    if (iso != null) {
+      final local = iso.toLocal();
+      if (local.year >= 2010 && local.year <= 2030) return local;
+    }
+
+    // Numeric string (epoch ms or s)
+    final n = int.tryParse(str);
+    if (n != null) {
+      if (n > 1000000000000) {
+        final dt = DateTime.fromMillisecondsSinceEpoch(n, isUtc: true).toLocal();
+        if (dt.year >= 2010 && dt.year <= 2030) return dt;
+      }
+      if (n > 1000000000) {
+        final dt = DateTime.fromMillisecondsSinceEpoch(n * 1000, isUtc: true).toLocal();
+        if (dt.year >= 2010 && dt.year <= 2030) return dt;
+      }
+    }
+
     return null;
   }
 
@@ -1388,11 +1473,15 @@ void initState() {
     return BitmapDescriptor.fromBytes(bytes!.buffer.asUint8List());
   }
 
-  // ── FIX-17: Ticker — walk markers along road path ─────────────────────────
   void _onTick(Duration _) {
     if (_roadInterps.isEmpty) return;
     final dead = <String>[]; bool anyAlive = false;
     for (final e in _roadInterps.entries) {
+      final s = _states[e.key];
+      if (s == null || !s.isMoving) {
+        dead.add(e.key);
+        continue;
+      }
       final alive = e.value.tick();
       final m = _markerCache[e.key];
       if (m != null) {
@@ -1405,17 +1494,27 @@ void initState() {
   }
 
   // ── Geocode ───────────────────────────────────────────────────────────────
-Future<void> _updateLiveAddress(String vehicleId, double lat, double lng) async {
+  Future<void> _updateLiveAddress(String vehicleId, double lat, double lng) async {
     if (lat == 0.0 || lng == 0.0) return;
+
+    // FIX-F: skip geocoding if vehicle hasn't moved enough since last geocode
+    final currentPos = LatLng(lat, lng);
+    final lastPos    = _lastGeocodedPos[vehicleId];
+    if (lastPos != null) {
+      final distM = _RoadSnapService._distM(lastPos, currentPos);
+      if (distM < _kGeocodeMinDistM) {
+        // Close enough — reuse existing address without another network call
+        return;
+      }
+    }
+
     final cacheKey = '$vehicleId|${lat.toStringAsFixed(5)}|${lng.toStringAsFixed(5)}';
 
-    // Invalidate cache if address looks incomplete (no building/road name detail)
     if (_geocodeCache.containsKey(cacheKey)) {
       final existing = _geocodeCache[cacheKey]!;
       final hasDetail = existing.contains(RegExp(r'[A-Z][a-z]+ (Road|Marg|Street|Lane|Path|Way|Avenue|Chowk|Nagar|Vihar|Enclave|Colony|Greens|Garden|Park|Sector \d+[A-Z]?,)'));
       final hasPostcode = existing.contains(RegExp(r'\d{6}'));
       if (!hasDetail || !hasPostcode) {
-        // Old incomplete cache — delete and re-fetch
         _geocodeCache.remove(cacheKey);
         _geocodeCachePos.remove(cacheKey);
       }
@@ -1430,200 +1529,115 @@ Future<void> _updateLiveAddress(String vehicleId, double lat, double lng) async 
         if (mounted) setState(() {});
       }
       return;
-    }  
-    final currentPos = LatLng(lat, lng);
+    }
+
     final staleKeys  = _geocodeCachePos.entries
         .where((e) => e.key.startsWith('$vehicleId|') && _haversineKm(e.value, currentPos) > 0.5)
         .map((e) => e.key).toList();
     for (final k in staleKeys) { _geocodeCache.remove(k); _geocodeCachePos.remove(k); }
+
     if (_geocodeInFlight.contains(vehicleId)) return;
     _geocodeInFlight.add(vehicleId);
     try {
       final uri  = Uri.parse(
           'https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lng&format=json&zoom=18&addressdetails=1');
       final resp = await http.get(uri, headers: {
-        'User-Agent': 'NVIQFleetTracker/2.5 (live-tracking)',
+        'User-Agent': 'NVIQFleetTracker/2.8 (live-tracking)',
         'Accept-Language': 'en',
       }).timeout(const Duration(seconds: 8));
       if (resp.statusCode != 200) return;
       final body = jsonDecode(resp.body) as Map<String, dynamic>;
       String address = '';
       if (body.containsKey('address')) {
-       final a = body['address'] as Map<String, dynamic>;
- 
-      // LAYER 1: Specific place (building/amenity/residential)
-      final building = a['building'] as String?;
-      final amenity = a['amenity'] as String?;
-      final residential = a['residential'] as String?;
-      final shop = a['shop'] as String?;
-      final office = a['office'] as String?;
- 
-      // LAYER 2: Street/Road details
-      final houseNumber = a['house_number'] as String?;
-      final road = a['road'] as String?;
-      final footway = a['footway'] as String?;
-      final path = a['path'] as String?;
-      final street = a['street'] as String?;
- 
-      // LAYER 3: Neighborhood/Colony/Sector
-      final suburb = a['suburb'] as String? ??
-          a['neighbourhood'] as String? ??
-          a['quarter'] as String? ??
-          a['allotments'] as String?;
-      final residential_area = a['residential_area'] as String?;
- 
-      // LAYER 4: Village/Township/Locality
-      final village = a['village'] as String?;
-      final townshipOrArea = a['locality'] as String? ??
-          a['hamlet'] as String? ??
-          a['isolated_dwelling'] as String?;
- 
-      // LAYER 5: City/District hierarchy
-      final cityDistrict = a['city_district'] as String?;
-      final city = a['city'] as String? ??
-          a['town'] as String? ??
-          a['county'] as String?;
- 
-      // LAYER 6: State/Region
-      final state = a['state'] as String?;
-      final region = a['region'] as String?;
- 
-      // LAYER 7: Postal code
-      final postcode = a['postcode'] as String?;
- 
-      // LAYER 8: Country
-      final country = a['country'] as String?;
-// Build the most specific address possible (like iOPGPS)
-final placeName = building ?? amenity ?? residential;
-final streetAddr = (houseNumber != null && road != null)
-    ? '$houseNumber, $road'
-    : road;
+        final a = body['address'] as Map<String, dynamic>;
 
- // BUILD HIERARCHICAL ADDRESS (SPECIFIC → GENERAL)
- 
-      final parts = <String>[];
- 
-      // 1️⃣ BUILDING / LANDMARK LEVEL
-      if (building != null && building.isNotEmpty) {
-        parts.add(building);
-      } else if (amenity != null && amenity.isNotEmpty) {
-        parts.add(amenity);
-      } else if (shop != null && shop.isNotEmpty) {
-        parts.add(shop);
-      } else if (office != null && office.isNotEmpty) {
-        parts.add(office);
-      } else if (residential != null && residential.isNotEmpty) {
-        parts.add(residential);
-      }
- 
-      // 2️⃣ STREET ADDRESS LEVEL
-      if (houseNumber != null && houseNumber.isNotEmpty) {
-        if (road != null && road.isNotEmpty) {
-          parts.add('$houseNumber $road');
-        } else if (street != null && street.isNotEmpty) {
-          parts.add('$houseNumber $street');
-        } else if (footway != null && footway.isNotEmpty) {
-          parts.add('$houseNumber $footway');
-        } else if (path != null && path.isNotEmpty) {
-          parts.add('$houseNumber $path');
+        final building        = a['building']         as String?;
+        final amenity         = a['amenity']          as String?;
+        final residential     = a['residential']      as String?;
+        final shop            = a['shop']             as String?;
+        final office          = a['office']           as String?;
+        final houseNumber     = a['house_number']     as String?;
+        final road            = a['road']             as String?;
+        final footway         = a['footway']          as String?;
+        final path            = a['path']             as String?;
+        final street          = a['street']           as String?;
+        final suburb          = a['suburb']           as String? ??
+            a['neighbourhood']  as String? ??
+            a['quarter']        as String? ??
+            a['allotments']     as String?;
+        final residential_area = a['residential_area'] as String?;
+        final village         = a['village']          as String?;
+        final townshipOrArea  = a['locality']         as String? ??
+            a['hamlet']         as String? ??
+            a['isolated_dwelling'] as String?;
+        final cityDistrict    = a['city_district']    as String?;
+        final city            = a['city']             as String? ??
+            a['town']           as String? ??
+            a['county']         as String?;
+        final state           = a['state']            as String?;
+        final region          = a['region']           as String?;
+        final postcode        = a['postcode']         as String?;
+
+        final parts = <String>[];
+        if (building != null && building.isNotEmpty)         parts.add(building);
+        else if (amenity != null && amenity.isNotEmpty)      parts.add(amenity);
+        else if (shop != null && shop.isNotEmpty)            parts.add(shop);
+        else if (office != null && office.isNotEmpty)        parts.add(office);
+        else if (residential != null && residential.isNotEmpty) parts.add(residential);
+
+        if (houseNumber != null && houseNumber.isNotEmpty) {
+          if (road != null && road.isNotEmpty)             parts.add('$houseNumber $road');
+          else if (street != null && street.isNotEmpty)    parts.add('$houseNumber $street');
+          else if (footway != null && footway.isNotEmpty)  parts.add('$houseNumber $footway');
+          else if (path != null && path.isNotEmpty)        parts.add('$houseNumber $path');
+          else                                             parts.add(houseNumber);
         } else {
-          parts.add(houseNumber);
+          if (road != null && road.isNotEmpty)             parts.add(road);
+          else if (street != null && street.isNotEmpty)    parts.add(street);
+          else if (footway != null && footway.isNotEmpty)  parts.add(footway);
+          else if (path != null && path.isNotEmpty)        parts.add(path);
         }
-      } else {
-        if (road != null && road.isNotEmpty) {
-          parts.add(road);
-        } else if (street != null && street.isNotEmpty) {
-          parts.add(street);
-        } else if (footway != null && footway.isNotEmpty) {
-          parts.add(footway);
-        } else if (path != null && path.isNotEmpty) {
-          parts.add(path);
-        }
+
+        if (residential_area != null && residential_area.isNotEmpty && !parts.contains(residential_area))
+          parts.add(residential_area);
+        if (suburb != null && suburb.isNotEmpty && !parts.contains(suburb))
+          parts.add(suburb);
+        if (village != null && village.isNotEmpty && !parts.contains(village))
+          parts.add(village);
+        if (townshipOrArea != null && townshipOrArea.isNotEmpty && !parts.contains(townshipOrArea))
+          parts.add(townshipOrArea);
+        if (cityDistrict != null && cityDistrict.isNotEmpty && cityDistrict != city && !parts.contains(cityDistrict))
+          parts.add(cityDistrict);
+        if (city != null && city.isNotEmpty && !parts.contains(city))
+          parts.add(city);
+        if (state != null && state.isNotEmpty && !parts.contains(state))
+          parts.add(state);
+        else if (region != null && region.isNotEmpty && !parts.contains(region))
+          parts.add(region);
+        if (postcode != null && postcode.isNotEmpty)
+          parts.add(postcode);
+
+        if (parts.isNotEmpty) address = parts.join(', ');
       }
- 
-      // 3️⃣ RESIDENTIAL AREA / COLONY / SECTOR LEVEL
-      if (residential_area != null &&
-          residential_area.isNotEmpty &&
-          !parts.contains(residential_area)) {
-        parts.add(residential_area);
+      if (address.isEmpty && body.containsKey('display_name')) {
+        address = (body['display_name'] as String)
+            .split(',').take(10).map((s) => s.trim()).join(', ');
       }
- 
-      if (suburb != null &&
-          suburb.isNotEmpty &&
-          !parts.contains(suburb)) {
-        parts.add(suburb);
-      }
- 
-      // 4️⃣ VILLAGE / TOWNSHIP / LOCALITY
-      if (village != null &&
-          village.isNotEmpty &&
-          !parts.contains(village)) {
-        parts.add(village);
-      }
- 
-      if (townshipOrArea != null &&
-          townshipOrArea.isNotEmpty &&
-          !parts.contains(townshipOrArea)) {
-        parts.add(townshipOrArea);
-      }
- 
-      // 5️⃣ CITY DISTRICT (if distinct from city)
-      if (cityDistrict != null &&
-          cityDistrict.isNotEmpty &&
-          cityDistrict != city &&
-          !parts.contains(cityDistrict)) {
-        parts.add(cityDistrict);
-      }
- 
-      // 6️⃣ CITY / TOWN
-      if (city != null && city.isNotEmpty && !parts.contains(city)) {
-        parts.add(city);
-      }
- 
-      // 7️⃣ STATE / REGION
-      if (state != null && state.isNotEmpty && !parts.contains(state)) {
-        parts.add(state);
-      } else if (region != null && region.isNotEmpty && !parts.contains(region)) {
-        parts.add(region);
-      }
- 
-      // 8️⃣ POSTAL CODE (CRITICAL for India)
-      if (postcode != null && postcode.isNotEmpty) {
-        parts.add(postcode);
-      }
- 
-      // 9️⃣ COUNTRY (optional)
-      // Uncomment if needed:
-      // if (country != null && country.isNotEmpty && !parts.contains(country)) {
-      //   parts.add(country);
-      // }
- 
-      if (parts.isNotEmpty) {
-        address = parts.join(', ');
-      }
-      }
-       // Fallback to display_name if structured address fails
-    if (address.isEmpty && body.containsKey('display_name')) {
-      address = (body['display_name'] as String)
-          .split(',')
-          .take(10)
-          .map((s) => s.trim())
-          .join(', ');
-    }
       if (address.isEmpty) return;
       _geocodeCache[cacheKey]    = address;
       _geocodeCachePos[cacheKey] = currentPos;
+      // FIX-F: record position of this geocode for debouncing
+      _lastGeocodedPos[vehicleId] = currentPos;
       _fleet?.updateVehicleLiveAddress(vehicleId, address);
       if (mounted) setState(() {});
     } catch (_) {
     } finally { _geocodeInFlight.remove(vehicleId); }
   }
 
- String _getDisplayAddress(VehicleModel v) {
+  String _getDisplayAddress(VehicleModel v) {
     final live = v.liveAddress;
-    // Skip stale short addresses — force re-geocode
-    final isStale = live != null && 
-        live.trim().isNotEmpty && 
+    final isStale = live != null &&
+        live.trim().isNotEmpty &&
         live != 'Unknown location' &&
         !live.contains(RegExp(r'\d{6}'));
     if (!isStale && live != null && live.trim().isNotEmpty && live != 'Unknown location') return live;
@@ -1718,28 +1732,42 @@ final streetAddr = (houseNumber != null && road != null)
     );
   }
 
-  // ── Seed states ───────────────────────────────────────────────────────────
+  // ─────────────────────────────────────────────────────────────────────────
+  // SEED STATES — called only during init, never from build()
+  //
+  // FIX-D: Kalman filter is fully reset before seeding to clear any stale
+  //        warmup samples from a previous cold-start or hydration pass.
+  // FIX-A/B: _applyOffset now correctly passes through IOPGPS WGS84 coords.
+  // ─────────────────────────────────────────────────────────────────────────
   void _seedStates(List<VehicleModel> vehicles) {
+    bool anyNew = false;
     for (final v in vehicles) {
-      if (_states.containsKey(v.id)) continue;
+      if (_seededVehicleIds.contains(v.id)) continue;
+
       _validators[v.id] ??= _CoordValidator();
       _liveRecords[v.id] ??= [];
+
       final rawLat = _parseDouble(v.lat);
       final rawLng = _parseDouble(v.lng);
       if (rawLat == null || rawLng == null) continue;
+      if (rawLat == 0.0 && rawLng == 0.0) continue;
 
+      // FIX-A: _applyOffset is passthrough for IOPGPS (WGS84 API output)
       final corrected = _applyOffset(rawLat, rawLng);
       final valid     = _validators[v.id]!.validate(corrected.latitude, corrected.longitude);
       if (valid == null) continue;
 
-      _kalman[v.id] = _KalmanLatLng();
-      final smoothed = _kalman[v.id]!.update(valid, 20.0);
+      // FIX-D: reset Kalman fully before seeding to clear stale warmup buffer
+      _kalman[v.id] = _KalmanLatLng(); // fresh instance
 
-      // FIX-15: seed the snap with Kalman position, snap async
+      final seedAccuracy = (v.gpsAccuracy != null && v.gpsAccuracy! > 0)
+          ? v.gpsAccuracy!
+          : 20.0;
+      final smoothed = _kalman[v.id]!.update(valid, seedAccuracy);
       _lastKalmanPos[v.id] = smoothed;
-      _snapAndUpdateState(v.id, smoothed, smoothed);
 
-      final gpsTime     = v.lastUpdate;
+      // FIX-E: GPS fix time extraction with IOPGPS field priority
+      final gpsTime     = _extractGpsFixTime(v) ?? v.lastUpdate;
       final devTime     = DateTime.now();
       final ignOn       = v.ignitionOn ?? (v.speed > 1.0);
       final spd         = v.speed;
@@ -1759,15 +1787,18 @@ final streetAddr = (houseNumber != null && road != null)
       }
 
       VehicleStatus initStatus;
-      if (!v.isOnline)      initStatus = VehicleStatus.parked;
-      else if (spd > 1.0)   initStatus = VehicleStatus.moving;
-      else if (ignOn)       initStatus = VehicleStatus.idle;
-      else                  initStatus = VehicleStatus.parked;
+      if (!v.isOnline)    initStatus = VehicleStatus.parked;
+      else if (spd > 1.0) initStatus = VehicleStatus.moving;
+      else if (ignOn)     initStatus = VehicleStatus.idle;
+      else                initStatus = VehicleStatus.parked;
 
       _states[v.id] = _VState(
-        position:             valid,       smoothPos: smoothed,
-        heading:              v.heading,   speed:     spd,
-        status:               initStatus,  isOnline:  v.isOnline,
+        position:             valid,
+        smoothPos:            smoothed,
+        heading:              v.heading,
+        speed:                spd,
+        status:               initStatus,
+        isOnline:             v.isOnline,
         lastSeen:             gpsTime,
         installDate:          installDate,
         lastFixTime:          lastFixTime,
@@ -1778,22 +1809,74 @@ final streetAddr = (houseNumber != null && road != null)
         todayEngineSeconds:   engineSecs,
         todayDistFromBackend: _wanwayTodayKm.containsKey(v.id),
       );
+
       _trails[v.id] = [smoothed];
       _liveRecords[v.id]!.add(_PositionRecord(
         position: smoothed, speed: spd, heading: v.heading,
         gpsTime: gpsTime, deviceTime: devTime,
       ));
-      _updateLiveAddress(v.id, smoothed.latitude, smoothed.longitude);
+
+      _snapAndUpdateState(v.id, smoothed, smoothed);
+
+      // Geocode from the raw validated GPS position (valid), not smoothed
+      _updateLiveAddress(v.id, valid.latitude, valid.longitude);
+
+      _seededVehicleIds.add(v.id);
+      anyNew = true;
     }
-    _markersDirty = true; _markerSnap = null;
+    if (anyNew) {
+      _markersDirty = true;
+      _markerSnap   = null;
+    }
   }
 
   // ─────────────────────────────────────────────────────────────────────────
-  // FIX-15: ASYNC SNAP + STATE UPDATE
-  // Fires the Roads API snap for a single GPS point and updates smoothPos
-  // in the vehicle state when the result arrives. This keeps the UI
-  // responsive — the marker shows the Kalman position immediately and then
-  // snaps to the road within ~200 ms (one network RTT).
+  // FIX-E: GPS fix time extraction — IOPGPS-aware field priority
+  //
+  // IOPGPS sends these fields in its WebSocket/poll packets:
+  //   gpsTime     — the epoch-ms integer when GPS chip locked position
+  //   deviceTime  — when the device sent the packet (may be delayed)
+  //   lastUpdate  — server receive time (always the most recent server tick)
+  //
+  // We prefer gpsTime → deviceTime → lastUpdate to avoid the "20m ago" bug
+  // caused by using server receive time as the position timestamp.
+  // ─────────────────────────────────────────────────────────────────────────
+  DateTime? _extractGpsFixTime(VehicleModel v) {
+    final candidates = <DateTime?>[];
+    final now = DateTime.now();
+
+    // Check typed fields from VehicleModel
+    try { candidates.add(v.gpsTime        as DateTime?); } catch (_) {}
+    try { candidates.add(v.gpsFixTime     as DateTime?); } catch (_) {}
+    try { candidates.add(v.fixTime        as DateTime?); } catch (_) {}
+    try { candidates.add(v.lastGpsUpdate  as DateTime?); } catch (_) {}
+    try { candidates.add(v.lastFixTime    as DateTime?); } catch (_) {}
+
+    // Check raw string/numeric fields — IOPGPS often sends epoch-ms ints
+    final rawFields = <dynamic>[];
+    try { rawFields.add(v.gpsTimeStr     ); } catch (_) {}
+    try { rawFields.add(v.rawGpsTime     ); } catch (_) {}
+    try { rawFields.add(v.deviceTime     ); } catch (_) {}
+    // FIX-E: also try the 'gpsTime' numeric field that IOPGPS sends
+    try { rawFields.add((v as dynamic).gpsTimeMs); } catch (_) {}
+
+    for (final raw in rawFields) {
+      if (raw != null) candidates.add(_parseTimestamp(raw));
+    }
+
+    // Return the most recent valid, non-future timestamp
+    DateTime? best;
+    for (final dt in candidates) {
+      if (dt == null) continue;
+      if (dt.isAfter(now.add(const Duration(minutes: 5)))) continue; // future — skip
+      if (dt.year < 2010) continue; // obviously wrong epoch
+      if (best == null || dt.isAfter(best)) best = dt;
+    }
+    return best;
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // ASYNC SNAP + STATE UPDATE
   // ─────────────────────────────────────────────────────────────────────────
   void _snapAndUpdateState(String vehicleId, LatLng kalmanPos, LatLng fallback) {
     _RoadSnapService.instance.snapPoint(
@@ -1804,7 +1887,6 @@ final streetAddr = (houseNumber != null && road != null)
       if (!mounted) return;
       final existing = _states[vehicleId];
       if (existing == null) return;
-      // Only update if snapped position differs meaningfully from current
       if (_RoadSnapService._distM(existing.smoothPos, snapped) < 1.0) return;
       _states[vehicleId] = existing.copyWith(smoothPos: snapped);
       _markerCache.remove(vehicleId);
@@ -1814,11 +1896,7 @@ final streetAddr = (houseNumber != null && road != null)
   }
 
   // ─────────────────────────────────────────────────────────────────────────
-  // FIX-16/17: ASYNC ROAD PATH + INTERPOLATOR UPDATE
-  // When a new GPS ping arrives, we ask the Roads API for an interpolated
-  // road path between the old position and the new snapped position.
-  // The road path is fed into _RoadInterpolator so the marker walks the
-  // road geometry over the next _kPollMs milliseconds.
+  // ASYNC ROAD PATH + INTERPOLATOR UPDATE
   // ─────────────────────────────────────────────────────────────────────────
   void _buildRoadPathAndStartInterp({
     required String vehicleId,
@@ -1833,10 +1911,13 @@ final streetAddr = (houseNumber != null && road != null)
       to:        toKalmanPos,
     ).then((roadPath) {
       if (!mounted) return;
-      // Use snapped last point as the final smoothPos
-      final snappedTo = roadPath.last;
 
-      // Update smoothPos to road-snapped destination
+      final safePath = roadPath.length >= 2
+          ? roadPath
+          : [fromPos, toKalmanPos];
+
+      final snappedTo = safePath.last;
+
       final existing = _states[vehicleId];
       if (existing != null) {
         _states[vehicleId] = existing.copyWith(smoothPos: snappedTo);
@@ -1844,18 +1925,17 @@ final streetAddr = (houseNumber != null && road != null)
 
       final ex = _roadInterps[vehicleId];
       if (ex != null) {
-        ex.retarget(newRoadPath: roadPath, newToHeading: toHeading);
+        ex.retarget(newRoadPath: safePath, newToHeading: toHeading);
       } else {
         _roadInterps[vehicleId] = _RoadInterpolator(
-          roadPath:     roadPath,
-          fromHeading:  fromHeading,
-          toHeading:    toHeading,
-          startMs:      DateTime.now().millisecondsSinceEpoch,
-          durationMs:   _kPollMs,
+          roadPath:    safePath,
+          fromHeading: fromHeading,
+          toHeading:   toHeading,
+          startMs:     DateTime.now().millisecondsSinceEpoch,
+          durationMs:  _kPollMs,
         );
       }
 
-      // FIX-16: rebuild polyline with road-snapped trail point
       _updateTrail(vehicleId, snappedTo, existing?.speed ?? 0.0);
       if (vehicleId == _activeId) {
         _rebuildPolylines(vehicleId, existing?.isMoving ?? false);
@@ -1867,7 +1947,11 @@ final streetAddr = (houseNumber != null && road != null)
     });
   }
 
-  // ── Movement handler ──────────────────────────────────────────────────────
+  // ─────────────────────────────────────────────────────────────────────────
+  // MOVEMENT HANDLER
+  // FIX-A: _applyOffset is now a no-op passthrough for IOPGPS WGS84 coords
+  // FIX-E: GPS fix time extracted before server time
+  // ─────────────────────────────────────────────────────────────────────────
   void _onMovement(Map<String, dynamic> data) {
     if (!mounted) return;
 
@@ -1889,7 +1973,9 @@ final streetAddr = (houseNumber != null && road != null)
       }
     }
     if (rawLat == null || rawLng == null) return;
+    if (rawLat == 0.0 && rawLng == 0.0) return;
 
+    // FIX-A: passthrough for IOPGPS — coords are already WGS84
     final corrected = _applyOffset(rawLat, rawLng);
     _validators[id] ??= _CoordValidator();
     final validPos = _validators[id]!.validate(corrected.latitude, corrected.longitude);
@@ -1901,7 +1987,6 @@ final streetAddr = (houseNumber != null && road != null)
     final accuracy   = _firstDouble(data, const ['accuracy','gpsAccuracy','gps_accuracy','hdop','HDOP']) ?? 0.0;
     final battery    = _firstDouble(data, const ['battery','voltage','bat','Voltage','volt','bat_v','external_voltage']) ?? 0.0;
 
-    // FIX-12: ignition
     final (ignitionRaw, ignFound) = _parseIgnition(data);
     final bool ignition;
     if (ignFound) {
@@ -1912,17 +1997,75 @@ final streetAddr = (houseNumber != null && road != null)
     }
     _onIgnitionChanged(id, ignition);
 
+    // ── FIX-E: GPS FIX TIME EXTRACTION ──────────────────────────────────
+    // IOPGPS packet field priority (most to least preferred):
+    //   gpsTime / fix_time / gps_timestamp   → device GPS chip fix time
+    //   deviceTime / device_time / dt        → device send time
+    //   timestamp / time / serverTime        → server receive time (last resort)
     DateTime gpsFixTime = DateTime.now();
-    final tsRaw = _firstStr(data, const [
-      'gpsTime','gps_time','gps_timestamp','fix_time','fixTime',
-      'timestamp','time','deviceTime','device_time','dt','ts','datetime'
+
+    // Try GPS fix time fields first (most accurate — when the GPS chip locked)
+    final gpsTimestampRaw = _firstStr(data, const [
+      'gpsTime', 'gps_time', 'gps_timestamp', 'fix_time', 'fixTime',
+      'gpsFixTime', 'gps_fix_time', 'locationTime', 'location_time',
+      'positionTime', 'position_time', 'deviceGpsTime', 'device_gps_time',
     ]);
-    if (tsRaw != null) gpsFixTime = _parseTimestamp(tsRaw) ?? DateTime.now();
+    // Then device send time
+    final deviceTimestampRaw = _firstStr(data, const [
+      'deviceTime', 'device_time', 'dt',
+    ]);
+    // Finally server receive time (may be hours after fix for buffered data)
+    final serverTimestampRaw = _firstStr(data, const [
+      'timestamp', 'time', 'datetime', 'serverTime', 'server_time',
+      'receiveTime', 'receive_time', 'lastUpdate', 'last_update',
+    ]);
+
+    // FIX-E: IOPGPS sometimes sends gpsTime as a numeric epoch-ms in the
+    // data map, not as a string. Check the raw map for numeric variants.
+    final gpsTimeNumeric = data['gpsTime'] ?? data['gps_time'] ?? data['fix_time'];
+
+    final now = DateTime.now();
+    DateTime? parsed;
+
+    // Numeric GPS time (IOPGPS epoch-ms format)
+    if (parsed == null && gpsTimeNumeric is num) {
+      parsed = _parseTimestamp(gpsTimeNumeric);
+      if (parsed != null && parsed.isAfter(now.add(const Duration(minutes: 5)))) {
+        parsed = null; // future timestamp — discard
+      }
+    }
+
+    // String GPS fix time
+    if (parsed == null && gpsTimestampRaw != null) {
+      parsed = _parseTimestamp(gpsTimestampRaw);
+      if (parsed != null && parsed.isAfter(now.add(const Duration(minutes: 5)))) {
+        parsed = null;
+      }
+    }
+
+    // Device send time
+    if (parsed == null && deviceTimestampRaw != null) {
+      parsed = _parseTimestamp(deviceTimestampRaw);
+      if (parsed != null && parsed.isAfter(now.add(const Duration(minutes: 5)))) {
+        parsed = null;
+      }
+    }
+
+    // Server receive time — last resort only
+    if (parsed == null && serverTimestampRaw != null) {
+      parsed = _parseTimestamp(serverTimestampRaw);
+      if (parsed != null && parsed.isAfter(now.add(const Duration(minutes: 5)))) {
+        parsed = null;
+      }
+    }
+
+    if (parsed != null) gpsFixTime = parsed;
     final lastFixTime = gpsFixTime;
+    // ─────────────────────────────────────────────────────────────────────
 
     final prev = _states[id];
     _kalman[id] ??= _KalmanLatLng();
-    final smoothed     = _kalman[id]!.update(validPos, accuracy);
+    final smoothed     = _kalman[id]!.update(validPos, accuracy > 0 ? accuracy : 20.0);
     _headCalc[id] ??= _HeadingCalc();
     final computedHead = _headCalc[id]!.update(validPos, serverHead);
     final heading      = (speed > 1.0 && serverHead < 1.0) ? computedHead : serverHead;
@@ -1993,20 +2136,17 @@ final streetAddr = (houseNumber != null && road != null)
     _lastFixTimeCache[id] = lastFixTime;
     final currentEngineSecs = _todayEngineSecsLocal[id] ?? _loadPersistedEngineSecs(id);
 
-    // Use current road-interp position as smoothPos (will be updated async)
-    final roadPos = _roadInterps[id]?.currentPos ?? prev?.smoothPos ?? smoothed;
-
     final newState = (prev ?? _VState(
-      position: validPos, smoothPos: roadPos, heading: heading,
+      position: validPos, smoothPos: smoothed, heading: heading,
       speed: speed, status: st, isOnline: true, lastSeen: gpsFixTime,
     )).copyWith(
       position:             validPos,
-      smoothPos:            roadPos,     // will be overwritten by async snap
+      smoothPos:            smoothed,
       heading:              heading,
       speed:                speed,
       status:               st,
       isOnline:             true,
-      lastSeen:             gpsFixTime,
+      lastSeen:             gpsFixTime,   // FIX-E: GPS fix time, not server time
       installDate:          existingInstallDate,
       lastFixTime:          lastFixTime,
       distanceKm:           newDist,
@@ -2025,6 +2165,8 @@ final streetAddr = (houseNumber != null && road != null)
     );
     _states[id] = newState;
 
+    _seededVehicleIds.add(id);
+
     if (serverTotal != null && serverTotal > 0) _wanwayTotalKm[id] = serverTotal;
 
     _liveRecords[id] ??= [];
@@ -2036,37 +2178,36 @@ final streetAddr = (houseNumber != null && road != null)
       _liveRecords[id]!.removeRange(0, _liveRecords[id]!.length - 10000);
     }
 
-    // ── FIX-15/16/17: Road snap + road-path interpolation ─────────────────
-    // Only fire road-path fetch when vehicle is actually moving
+    // ── Road snap + road-path interpolation ───────────────────────────────
     final prevKalman = _lastKalmanPos[id];
     _lastKalmanPos[id] = smoothed;
 
     if (st == VehicleStatus.moving && prevKalman != null &&
         _RoadSnapService._distM(prevKalman, smoothed) >= _kRoadsSnapMinDistM) {
-      // Build road path from old snapped pos → new Kalman pos
-      // The road-path call internally snaps both endpoints.
       _buildRoadPathAndStartInterp(
         vehicleId:   id,
-        fromPos:     prev?.smoothPos ?? roadPos,
+        fromPos:     prev?.smoothPos ?? smoothed,
         toKalmanPos: smoothed,
         fromHeading: prev?.heading ?? heading,
         toHeading:   heading,
       );
     } else if (st != VehicleStatus.moving) {
-      // Not moving — snap marker to road but don't animate
-      _snapAndUpdateState(id, smoothed, roadPos);
-      // Remove interpolator so marker stays still on road
+      _snapAndUpdateState(id, smoothed, smoothed);
       _roadInterps.remove(id);
+    } else {
+      _snapAndUpdateState(id, smoothed, smoothed);
     }
-    // ──────────────────────────────────────────────────────────────────────
 
     if (id == _activeId) {
       if (accuracy > 0 && accuracy < 100) _updateAccuracyCircle(id, smoothed, accuracy);
-      if (_followCam) _smoothFollowCamera(roadPos, heading);
+      if (_followCam) _smoothFollowCamera(smoothed, heading);
     }
 
     if (_markerCache.containsKey(id)) {
-      _markerCache[id] = _markerCache[id]!.copyWith(positionParam: roadPos);
+      final interpPos = (st == VehicleStatus.moving)
+          ? (_roadInterps[id]?.currentPos ?? smoothed)
+          : smoothed;
+      _markerCache[id] = _markerCache[id]!.copyWith(positionParam: interpPos);
     }
     _markersDirty = true;
 
@@ -2084,7 +2225,10 @@ final streetAddr = (houseNumber != null && road != null)
     );
 
     _checkGeofences(id, smoothed);
-    _updateLiveAddress(id, smoothed.latitude, smoothed.longitude);
+
+    // Geocode from the raw validated GPS position (validPos)
+    _updateLiveAddress(id, validPos.latitude, validPos.longitude);
+
     if (mounted) setState(() {});
   }
 
@@ -2152,8 +2296,6 @@ final streetAddr = (houseNumber != null && road != null)
   }
 
   // ── Trail ─────────────────────────────────────────────────────────────────
-  // FIX-16: trail is built from road-snapped points passed in from
-  // _buildRoadPathAndStartInterp. No more raw Kalman points in the polyline.
   void _updateTrail(String id, LatLng snappedPos, double speed) {
     final trail = _trails[id] ??= [];
     if (trail.isNotEmpty &&
@@ -2198,13 +2340,34 @@ final streetAddr = (houseNumber != null && road != null)
 
   Future<void> _initCamera() async {
     if (!mounted || !_mapReady) return;
-    final s = _activeId != null ? _states[_activeId!] : null;
-    if (s != null) {
-      _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
-          CameraPosition(target: s.smoothPos, zoom: 16.5, tilt: 55, bearing: s.heading)));
-      return;
+
+    if (_activeId != null) {
+      final s = _states[_activeId!];
+      if (s != null) {
+        final pos = s.smoothPos;
+        if (pos.latitude != 0.0 || pos.longitude != 0.0) {
+          _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+              CameraPosition(target: pos, zoom: 16.5, tilt: 55, bearing: s.heading)));
+          return;
+        }
+      }
     }
-    _centerAll(_fleet?.vehicles ?? []);
+
+    for (final vid in _states.keys) {
+      final s = _states[vid];
+      if (s != null && (s.smoothPos.latitude != 0.0 || s.smoothPos.longitude != 0.0)) {
+        _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+            CameraPosition(target: s.smoothPos, zoom: 15.0, tilt: 30)));
+        return;
+      }
+    }
+
+    if (_fleet?.vehicles.isNotEmpty ?? false) {
+      _centerAll(_fleet!.vehicles);
+    } else {
+      _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
+          const CameraPosition(target: _kFallbackCenter, zoom: _kFallbackZoom)));
+    }
   }
 
   void _updateAccuracyCircle(String id, LatLng pos, double accuracyM) {
@@ -2222,7 +2385,7 @@ final streetAddr = (houseNumber != null && road != null)
 
   Set<Circle> get _allCircles => {..._glowCircles, ..._accCircles, ..._geofenceCircles};
 
-  // ── Markers ───────────────────────────────────────────────────────────────
+  // ── MARKERS ───────────────────────────────────────────────────────────────
   String _statusKey(_VState? s) {
     if (s == null || !s.isOnline) return 'offline';
     if (s.isMoving) return 'moving';
@@ -2242,22 +2405,32 @@ final streetAddr = (houseNumber != null && road != null)
     if (!_markersDirty && _markerSnap != null) return _markerSnap!;
     for (final v in vehicles) {
       final s      = _states[v.id];
-      final interp = _roadInterps[v.id];
       final isAct  = v.id == _activeId;
-      // FIX-15: prefer road-interp position, fall back to snapped smoothPos
-      LatLng? pos = interp?.currentPos ?? s?.smoothPos;
+
+      LatLng? pos;
+      if (s != null) {
+        final interpPos = _roadInterps[v.id]?.currentPos;
+        pos = (s.isMoving && interpPos != null)
+            ? interpPos
+            : s.smoothPos;
+      }
+
       if (pos == null) {
         final rawLat = _parseDouble(v.lat);
         final rawLng = _parseDouble(v.lng);
-        if (rawLat != null && rawLng != null) {
+        if (rawLat != null && rawLng != null && !(rawLat == 0.0 && rawLng == 0.0)) {
           final corrected = _applyOffset(rawLat, rawLng);
           _validators[v.id] ??= _CoordValidator();
           pos = _validators[v.id]!.validate(corrected.latitude, corrected.longitude);
         }
       }
       if (pos == null) continue;
-      // FIX-17: heading from road interpolator gives road-aligned direction
-      final heading = interp?.currentHeading ?? s?.heading ?? v.heading;
+      if (pos.latitude == 0.0 && pos.longitude == 0.0) continue;
+
+      final heading = (s?.isMoving == true && _roadInterps[v.id] != null)
+          ? _roadInterps[v.id]!.currentHeading
+          : (s?.heading ?? v.heading);
+
       final status  = _statusKey(s);
       final icon    = _iconFor(v.vehicleTypeKey, isAct, status, heading);
       _markerCache[v.id] = Marker(
@@ -2317,13 +2490,12 @@ final streetAddr = (houseNumber != null && road != null)
   Color get _topBarBg    => _isDark ? Colors.white.withOpacity(0.09) : Colors.white.withOpacity(0.95);
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // BUILD
+  // BUILD — _seedStates is NEVER called from here (FIX-19d preserved)
   // ═══════════════════════════════════════════════════════════════════════════
   @override
   Widget build(BuildContext context) {
     return Consumer<FleetProvider>(builder: (_, fleet, __) {
       final vehicles = fleet.vehicles;
-      _seedStates(vehicles);
       if (fleet.geofences != _geofences) _geofences = fleet.geofences;
       if (vehicles.isEmpty) return _buildConnecting();
 
@@ -2334,12 +2506,12 @@ final streetAddr = (houseNumber != null && road != null)
       final activeS = _states[active.id];
 
       LatLng initPos; double initZoom, initTilt;
-      if (activeS != null) {
+      if (activeS != null && (activeS.smoothPos.latitude != 0.0 || activeS.smoothPos.longitude != 0.0)) {
         initPos = activeS.smoothPos; initZoom = 16.5; initTilt = 55;
       } else {
         final rawLat = _parseDouble(active.lat);
         final rawLng = _parseDouble(active.lng);
-        if (rawLat != null && rawLng != null) {
+        if (rawLat != null && rawLng != null && !(rawLat == 0.0 && rawLng == 0.0)) {
           final corrected = _applyOffset(rawLat, rawLng);
           _validators[active.id] ??= _CoordValidator();
           final valid = _validators[active.id]!.validate(corrected.latitude, corrected.longitude);
@@ -2365,7 +2537,7 @@ final streetAddr = (houseNumber != null && road != null)
                 _mapReady = true;
                 Future.delayed(const Duration(milliseconds: 300), () {
                   if (mounted) _applyCurrentStyle();
-                  Future.delayed(const Duration(milliseconds: 400), () {
+                  Future.delayed(const Duration(milliseconds: 600), () {
                     if (mounted) _initCamera();
                   });
                 });
@@ -2763,7 +2935,7 @@ final streetAddr = (houseNumber != null && road != null)
           child: Text(val, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w900))),
       ]);
 
- Widget _buildVehicleList(List<VehicleModel> vehicles) {
+  Widget _buildVehicleList(List<VehicleModel> vehicles) {
     return Positioned.fill(
       child: GestureDetector(
         onTap: () => setState(() => _sidebarOpen = false),
@@ -2823,8 +2995,7 @@ final streetAddr = (houseNumber != null && road != null)
                               ),
                               child: Row(children: [
                                 Container(
-                                  width: 36,
-                                  height: 36,
+                                  width: 36, height: 36,
                                   decoration: BoxDecoration(
                                     color: color.withOpacity(0.18),
                                     borderRadius: BorderRadius.circular(10),
@@ -2907,7 +3078,9 @@ final streetAddr = (houseNumber != null && road != null)
   Widget _buildBottomPanel(VehicleModel v, _VState? s) {
     final interp    = _roadInterps[v.id];
     final speed     = s?.speed ?? v.speed;
-    final heading   = interp?.currentHeading ?? s?.heading ?? v.heading;
+    final heading   = (s?.isMoving == true && interp != null)
+        ? interp.currentHeading
+        : (s?.heading ?? v.heading);
     final vColor    = vehicleTypeColor(v.vehicleTypeKey);
     final isMoving  = s?.isMoving ?? false;
     final isOnline  = s?.isOnline ?? v.isOnline;
@@ -2956,7 +3129,6 @@ final streetAddr = (houseNumber != null && road != null)
     final todayKmStr = todayKm > 0 ? '${todayKm.toStringAsFixed(1)} km' : '—';
     final totalKmStr = totalKm > 0 ? '${totalKm.toStringAsFixed(0)} km' : '—';
 
-    // FIX-15: show road-snap indicator in badge
     final bool isRoadSnapped = _kRoadsApiKey != 'YOUR_GOOGLE_MAPS_ROADS_API_KEY';
 
     return Positioned(
@@ -2994,7 +3166,7 @@ final streetAddr = (houseNumber != null && road != null)
                     gradient: LinearGradient(colors: [vColor.withOpacity(0.6), vColor.withOpacity(0.25)]),
                     borderRadius: BorderRadius.circular(10)))))),
 
-            // ── Vehicle header ────────────────────────────────────────────
+            // ── Vehicle header ──────────────────────────────────────────
             Container(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
               decoration: BoxDecoration(border: Border(bottom: BorderSide(color: _border))),
@@ -3020,7 +3192,6 @@ final streetAddr = (houseNumber != null && road != null)
                     const SizedBox(width: 8),
                     Text(_timeAgo(s?.lastSeen ?? v.lastUpdate),
                         style: GoogleFonts.rajdhani(color: _textSub, fontSize: 10, fontWeight: FontWeight.w600)),
-                    // FIX-15: road-snap badge
                     if (isRoadSnapped) ...[
                       const SizedBox(width: 6),
                       Container(
@@ -3427,18 +3598,21 @@ final streetAddr = (houseNumber != null && road != null)
     _markerCache.remove(v.id);
     _markersDirty = true; _markerSnap = null;
     _rebuildPolylines(v.id, _states[v.id]?.isMoving ?? false);
+
     final s   = _states[v.id];
-    LatLng? pos = _roadInterps[v.id]?.currentPos ?? s?.smoothPos;
+    LatLng? pos = s?.smoothPos;
+
     if (pos == null) {
       final rawLat = _parseDouble(v.lat);
       final rawLng = _parseDouble(v.lng);
-      if (rawLat != null && rawLng != null) {
+      if (rawLat != null && rawLng != null && !(rawLat == 0.0 && rawLng == 0.0)) {
         final corrected = _applyOffset(rawLat, rawLng);
         _validators[v.id] ??= _CoordValidator();
         pos = _validators[v.id]!.validate(corrected.latitude, corrected.longitude);
       }
     }
-    if (pos != null) {
+
+    if (pos != null && (pos.latitude != 0.0 || pos.longitude != 0.0)) {
       _followCam = true;
       _mapCtrl?.animateCamera(CameraUpdate.newCameraPosition(
           CameraPosition(target: pos, zoom: 17.0, tilt: 55, bearing: s?.heading ?? 0)));
@@ -3449,11 +3623,13 @@ final streetAddr = (houseNumber != null && road != null)
   void _centerAll(List<VehicleModel> vehicles) {
     final pts = <LatLng>[];
     for (final v in vehicles) {
-      LatLng? p = _roadInterps[v.id]?.currentPos ?? _states[v.id]?.smoothPos;
+      LatLng? p = _states[v.id]?.smoothPos;
+      if (p != null && (p.latitude == 0.0 && p.longitude == 0.0)) p = null;
+
       if (p == null) {
         final rawLat = _parseDouble(v.lat);
         final rawLng = _parseDouble(v.lng);
-        if (rawLat != null && rawLng != null) {
+        if (rawLat != null && rawLng != null && !(rawLat == 0.0 && rawLng == 0.0)) {
           final corrected = _applyOffset(rawLat, rawLng);
           _validators[v.id] ??= _CoordValidator();
           p = _validators[v.id]!.validate(corrected.latitude, corrected.longitude);

@@ -527,7 +527,7 @@ class _AlertsScreenState extends State<AlertsScreen>
       Navigator.of(context).pushReplacement(MaterialPageRoute(
         builder: (_) => LiveTrackingScreen(
           selectedVehicleId: widget.fromVehicleId,
-          vehicles: const [],
+          vehicles: const [], vehicleId: '',
         ),
       ));
     }

@@ -10,6 +10,12 @@
 // ✅ fetchReferralCode() added with local fallback
 // ✅ FIX: DailyAnalytics class removed — imported from vehicle_model.dart
 //         to avoid duplicate-type conflict with fleet_provider.dart
+//
+// USER-SCOPED FIX:
+// ✅ fetchLiveVehicles() now accepts ownerId and passes it as a query param
+//    so the backend only returns vehicles belonging to the current user.
+// ✅ fetchAlerts() now accepts ownerId for the same reason.
+// ✅ New users see a blank dashboard until they register their own vehicles.
 // ═════════════════════════════════════════════════════════════════════════════
 
 import 'dart:async';
@@ -139,9 +145,7 @@ class ApiService {
         for (final item in data) {
           if (item is! Map<String, dynamic>) continue;
           try {
-            final a = DailyAnalytics.fromMap(item);
-            // vehicle_model.dart's DailyAnalytics.fromMap uses 'totalDistanceKm'
-            // but the backend may send 'vehicleId' separately — read it here.
+            final a   = DailyAnalytics.fromMap(item);
             final vid = item['vehicleId']?.toString() ?? '';
             if (vid.isNotEmpty) result[vid] = a;
           } catch (e) {
@@ -233,15 +237,37 @@ class ApiService {
 
   // ═══════════════════════════════════════════════════════════════════════════
   // VEHICLES
+  //
+  // USER-SCOPED FIX:
+  // fetchLiveVehicles() now accepts an optional [ownerId] parameter.
+  // When provided, it is forwarded to the backend as a query parameter so the
+  // server returns ONLY vehicles that belong to this user. A new user who has
+  // not yet registered any vehicles will receive an empty list and correctly
+  // see the blank-state dashboard instead of every other user's vehicles.
+  //
+  // Backend requirement: your /api/tracking/live endpoint must honour
+  //   GET /api/tracking/live?ownerId=<id>
+  // and filter its query accordingly, e.g.:
+  //   const filter = ownerId ? { ownerId } : {};
+  //   const vehicles = await Vehicle.find(filter);
   // ═══════════════════════════════════════════════════════════════════════════
 
-  Future<List<VehicleModel>> fetchLiveVehicles() async {
+  Future<List<VehicleModel>> fetchLiveVehicles({String ownerId = ''}) async {
     try {
-      final h   = await _headers();
-      final res = await _req(() =>
-          _client.get(Uri.parse('$_base/api/tracking/live'), headers: h));
+      final h = await _headers();
+
+      // Build query params — only include ownerId when it's non-empty so the
+      // call still works for admin/debug contexts where no owner is specified.
+      final params = <String, String>{};
+      if (ownerId.isNotEmpty) params['ownerId'] = ownerId;
+
+      final uri = Uri.parse('$_base/api/tracking/live')
+          .replace(queryParameters: params.isEmpty ? null : params);
+
+      final res = await _req(() => _client.get(uri, headers: h));
 
       debugPrint('fetchLiveVehicles: status=${res.statusCode} '
+          'ownerId=$ownerId '
           'body=${res.body.substring(0, min(300, res.body.length))}');
 
       if (res.statusCode == 401) {
@@ -256,7 +282,7 @@ class ApiService {
       }
 
       final list = body['data'] as List? ?? [];
-      debugPrint('fetchLiveVehicles: ✅ got ${list.length} vehicles');
+      debugPrint('fetchLiveVehicles: ✅ got ${list.length} vehicles for ownerId=$ownerId');
 
       return list
           .whereType<Map<String, dynamic>>()
@@ -294,6 +320,8 @@ class ApiService {
         'pocContact': data['pocContact'],
         'fuel':       data['fuel']       ?? 100,
         'imei':       data['imei'],
+        // Always send ownerId so the backend can scope this vehicle correctly
+        if (data['ownerId'] != null) 'ownerId': data['ownerId'],
       };
 
       if (hasRealCoords) {
@@ -335,13 +363,29 @@ class ApiService {
 
   // ═══════════════════════════════════════════════════════════════════════════
   // ALERTS
+  //
+  // USER-SCOPED FIX:
+  // fetchAlerts() now accepts an optional [ownerId] parameter forwarded to
+  // the backend so only this user's alerts are returned.
+  //
+  // Backend requirement: your /api/alerts endpoint must honour
+  //   GET /api/alerts?ownerId=<id>&limit=<n>
   // ═══════════════════════════════════════════════════════════════════════════
 
-  Future<List<AlertModel>> fetchAlerts({int limit = 50}) async {
+  Future<List<AlertModel>> fetchAlerts({
+    int    limit   = 50,
+    String ownerId = '',
+  }) async {
     try {
-      final h   = await _headers();
-      final res = await _req(() =>
-          _client.get(Uri.parse('$_base/api/alerts?limit=$limit'), headers: h));
+      final h = await _headers();
+
+      final params = <String, String>{'limit': '$limit'};
+      if (ownerId.isNotEmpty) params['ownerId'] = ownerId;
+
+      final uri = Uri.parse('$_base/api/alerts')
+          .replace(queryParameters: params);
+
+      final res  = await _req(() => _client.get(uri, headers: h));
       final body = _json(res);
       if (body['success'] != true) return [];
       return (body['data'] as List? ?? [])

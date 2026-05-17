@@ -21,7 +21,7 @@ import '../models/vehicle_model.dart';
 import 'live_tracking_screen.dart';
 
 class VehicleListScreen extends StatefulWidget {
-  const VehicleListScreen({super.key});
+  const VehicleListScreen({super.key, required String selectedVehicleId});
 
   @override
   State<VehicleListScreen> createState() => _VehicleListScreenState();
@@ -481,7 +481,7 @@ class _VehicleListScreenState extends State<VehicleListScreen> {
       context,
       MaterialPageRoute(
         // ✅ FIXED: no `vehicles` param — LiveTrackingScreen reads from provider
-        builder: (_) => LiveTrackingScreen(selectedVehicleId: vehicle.id, vehicles: [],),
+        builder: (_) => LiveTrackingScreen(selectedVehicleId: vehicle.id, vehicles: [], vehicleId: '',),
       ),
     );
   }

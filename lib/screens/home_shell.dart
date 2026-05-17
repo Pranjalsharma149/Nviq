@@ -496,7 +496,7 @@ class _LiveTrackingOverlay extends StatelessWidget {
           : LiveTrackingScreen(
               selectedVehicleId:
                   fleet.selectedVehicle?.id ?? vehicles.first.id,
-              vehicles: const [],
+              vehicles: const [], vehicleId: '',
             ),
     );
   }

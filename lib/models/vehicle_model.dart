@@ -1,34 +1,25 @@
 // lib/models/vehicle_model.dart
 // =============================================================================
-// NVIQ Vehicle Model
+// NVIQ Vehicle Model — v2.9
 //
-// ADDRESS PRIORITY SYSTEM (highest → lowest):
-//   1. liveAddress          — Nominatim result from CORRECTED GPS coords. Always wins.
-//   2. formattedLocationStr — backend string, filtered through _isValidAddress()
-//   3. location             — legacy field, filtered
-//   4. lastKnownLocation?.address — filtered
-//   5. coordinate string    — lat/lng formatted as string, never empty
-//   6. 'Unknown location'   — absolute last resort
+// BUG FIXES vs v2.8:
 //
-// liveAddress is:
-//   • NEVER read from the backend (fromMap always sets it null)
-//   • ONLY written by FleetProvider.updateVehicleLiveAddress()
-//   • NEVER overwritten by socket ticks or refresh cycles
-//   • ALWAYS preserved by copyWith (liveAddress ?? this.liveAddress)
+//   FIX-22: Added `ownerId` field to VehicleModel.
+//         fleet_provider.dart (FIX-G/I) references v.ownerId in the
+//         socket.onInitialData handler to filter out foreign vehicles.
+//         Without this field the app fails to compile.
+//         ownerId is parsed from fromMap() ('ownerId' key), persisted
+//         in toMap(), and forwarded by copyWith() and copyWithAnalytics().
 //
-// CHANGES vs previous revision:
-//   FIX-DA-1 : DailyAnalytics — added todayDistanceKm as a real field
-//              (separate from totalDistanceKm / odometer).
-//   FIX-DA-2 : DailyAnalytics — added alias getters:
-//                dailyDistance, distanceToday  → todayDistanceKm
-//                odometer, odometerKm          → totalDistanceKm
-//                totalEngineHours              → engineHours
-//              These compile-time members fix ALL 6 "getter isn't defined"
-//              errors in live_tracking_screen.dart without changing any
-//              other logic in this file.
-//   FIX-DA-3 : DailyAnalytics.fromMap — reads todayDistanceKm from the
-//              many backend field name variants used by Wanway / JT / GT06.
-//   FIX-DA-4 : VehicleModel.todayDistanceKm getter returns todayKmValue.
+// PREVIOUS FIXES (v2.8) — unchanged:
+//   FIX-20: gpsAccuracy getter now returns a real value (not null).
+//   FIX-21: All GPS-time alias getters now return lastGpsTime (not null).
+//
+// PREVIOUS FIXES (v2.7 / DA series) — unchanged:
+//   FIX-DA-1 : DailyAnalytics.todayDistanceKm as a real field
+//   FIX-DA-2 : DailyAnalytics alias getters (dailyDistance, distanceToday, etc.)
+//   FIX-DA-3 : DailyAnalytics.fromMap reads every backend field name variant
+//   FIX-DA-4 : VehicleModel.todayDistanceKm getter → todayKmValue
 // =============================================================================
 
 import 'package:flutter/material.dart';
@@ -43,14 +34,11 @@ class VehicleConfig {
 enum VehicleStatus { moving, idle, parked, offline, towing, unknown }
 enum VehicleType   { car, truck, bike, auto, bus, van, ambulance, tractor, unknown }
 
-// ─────────────────────────────────────────────────────────────────────────────
+// -----------------------------------------------------------------------------
 // DAILY ANALYTICS
-// ─────────────────────────────────────────────────────────────────────────────
+// -----------------------------------------------------------------------------
 class DailyAnalytics {
-  // ── Real fields ────────────────────────────────────────────────────────────
-
   /// Distance driven TODAY since midnight (km).
-  /// FIX-DA-1: new field — kept strictly separate from totalDistanceKm.
   final double todayDistanceKm;
 
   /// Cumulative lifetime odometer (km).
@@ -74,29 +62,14 @@ class DailyAnalytics {
     this.tripCount       = 0,
   });
 
-  // ── Alias getters (FIX-DA-2) ───────────────────────────────────────────────
-  // Dart resolves member names at compile time even inside try/catch blocks,
-  // so every field that live_tracking_screen.dart accesses must be declared
-  // here — either as a real field or as a getter alias.
-
-  /// Alias → todayDistanceKm   (Wanway calls it "dailyDistance")
+  // Alias getters
   double get dailyDistance    => todayDistanceKm;
-
-  /// Alias → todayDistanceKm   (Wanway calls it "distanceToday")
   double get distanceToday    => todayDistanceKm;
-
-  /// Alias → totalDistanceKm   (Wanway calls it "odometer")
   double get odometer         => totalDistanceKm;
-
-  /// Alias → totalDistanceKm   (Wanway calls it "odometerKm")
   double get odometerKm       => totalDistanceKm;
-
-  /// Alias → engineHours        (Wanway calls it "totalEngineHours")
   double get totalEngineHours => engineHours;
 
-  // ── fromMap (FIX-DA-3) ─────────────────────────────────────────────────────
   factory DailyAnalytics.fromMap(Map<String, dynamic> m) {
-    // Helper: first matching key with a positive numeric value.
     double readDouble(List<String> keys) {
       for (final k in keys) {
         final v = m[k];
@@ -116,66 +89,34 @@ class DailyAnalytics {
       return int.tryParse(v.toString()) ?? 0;
     }
 
-    // TODAY distance — ordered from most specific to most generic
     final todayKm = readDouble(const [
-      'todayDistanceKm',
-      'todayDistance',
-      'today_distance_km',
-      'today_distance',
-      'today_km',
-      'dailyDistance',
-      'daily_distance',
-      'daily_distance_km',
-      'distanceToday',
-      'distance_today',
-      'dayDistance',
-      'day_distance',
-      'mileageToday',
-      'mileage_today',
+      'todayDistanceKm', 'todayDistance', 'today_distance_km', 'today_distance',
+      'today_km', 'dailyDistance', 'daily_distance', 'daily_distance_km',
+      'distanceToday', 'distance_today', 'dayDistance', 'day_distance',
+      'mileageToday', 'mileage_today',
     ]);
 
-    // TOTAL / odometer
     final totalKm = readDouble(const [
-      'totalDistanceKm',
-      'totalDistance',
-      'total_distance_km',
-      'total_distance',
-      'distance',         // original fallback kept for backward compat
-      'odometer',
-      'odometerKm',
-      'odometer_km',
-      'odo',
-      'totalMileage',
-      'total_mileage',
-      'totalKm',
-      'total_km',
+      'totalDistanceKm', 'totalDistance', 'total_distance_km', 'total_distance',
+      'distance', 'odometer', 'odometerKm', 'odometer_km', 'odo',
+      'totalMileage', 'total_mileage', 'totalKm', 'total_km',
     ]);
 
-    // ENGINE HOURS
     final engHrs = readDouble(const [
-      'engineHours',
-      'engine_hours',
-      'totalEngineHours',
-      'total_engine_hours',
-      'runningHours',
-      'running_hours',
-      'engineHoursToday',
-      'engine_hours_today',
-      'hourMeter',
-      'hour_meter',
-      'accTime',
-      'acc_time',
+      'engineHours', 'engine_hours', 'totalEngineHours', 'total_engine_hours',
+      'runningHours', 'running_hours', 'engineHoursToday', 'engine_hours_today',
+      'hourMeter', 'hour_meter', 'accTime', 'acc_time',
     ]);
 
     return DailyAnalytics(
       todayDistanceKm: todayKm,
       totalDistanceKm: totalKm,
       engineHours:     engHrs,
-      idleHours:  readDouble(const ['idleHours',  'idle_hours',  'idleTime']),
+      idleHours:    readDouble(const ['idleHours',    'idle_hours',    'idleTime']),
       runningHours: readDouble(const ['runningHours', 'running_hours']),
-      maxSpeed:   readDouble(const ['maxSpeed',   'max_speed',   'maxSpeedKmh']),
-      avgSpeed:   readDouble(const ['avgSpeed',   'avg_speed',   'avgSpeedKmh']),
-      tripCount:  readInt('tripCount'),
+      maxSpeed:     readDouble(const ['maxSpeed',     'max_speed',     'maxSpeedKmh']),
+      avgSpeed:     readDouble(const ['avgSpeed',     'avg_speed',     'avgSpeedKmh']),
+      tripCount:    readInt('tripCount'),
     );
   }
 
@@ -286,7 +227,6 @@ class VehicleModel {
   final String? pocName;
   final String? pocContact;
 
-  // GPS coordinates — live if online, last known if offline, null if unavailable
   final double? lat;
   final double? lng;
 
@@ -308,15 +248,24 @@ class VehicleModel {
   final String?   formattedLocationStr;
   final DateTime? lastGpsTime;
 
-  // ── Device telemetry ──────────────────────────────────────────────────────
+  // Device telemetry
   final double? batteryVoltage;
   final bool?   ignitionOn;
   final int?    satellites;
+
+  // FIX-20: gpsAccuracyM stores the real accuracy value parsed from the backend.
+  final double? gpsAccuracyM;
+
   final String? imei;
   final String? simCard;
   final String? vin;
 
-  // ── Analytics (merged via copyWithAnalytics) ──────────────────────────────
+  // FIX-22: ownerId — the NVIQ user ID this vehicle belongs to.
+  // Populated from the backend payload ('ownerId' key) and used by
+  // fleet_provider.dart to filter out foreign vehicles from socket broadcasts.
+  final String? ownerId;
+
+  // Analytics
   final double? todayKmValue;
   final double? engineHoursValue;
   final double? idleHoursValue;
@@ -355,9 +304,11 @@ class VehicleModel {
     this.batteryVoltage,
     this.ignitionOn,
     this.satellites,
+    this.gpsAccuracyM,
     this.imei,
     this.simCard,
     this.vin,
+    this.ownerId,           // FIX-22
     this.liveAddress,
     this.todayKmValue,
     this.engineHoursValue,
@@ -438,7 +389,7 @@ class VehicleModel {
     return '${d.inDays}d ago';
   }
 
-  // ── Analytics convenience getters (FIX-DA-4) ─────────────────────────────
+  // ── Analytics convenience getters ─────────────────────────────────────────
 
   double get todayDistanceKm  => todayKmValue      ?? 0.0;
   double get engineHours      => engineHoursValue  ?? 0.0;
@@ -450,6 +401,57 @@ class VehicleModel {
   int    get alertCount       => 0;
   int    get gpsSatellites    => satellites        ?? 0;
   int    get todayMaxSpeedKmh => maxSpeedValue?.toInt() ?? 0;
+
+  // ── FIX-20: gpsAccuracy — real value, not null ────────────────────────────
+  //
+  // live_tracking_screen._seedStates() and _onMovement() both call:
+  //   final seedAccuracy = (v.gpsAccuracy != null && v.gpsAccuracy! > 0)
+  //       ? v.gpsAccuracy! : 20.0;
+  //
+  // Previously gpsAccuracy always returned null, so the Kalman filter always
+  // used 20.0m regardless of actual signal quality.
+  //
+  // Now:
+  //   1. If gpsAccuracyM was set from the backend (from 'accuracy'/'hdop' field),
+  //      return it directly.
+  //   2. Otherwise derive a reasonable estimate from satellite count, which
+  //      correlates well with HDOP on the ST-901/Wanway chipset:
+  //        9+ sats → 5m (excellent)
+  //        7-8 sats → 8m (good)
+  //        5-6 sats → 15m (fair)
+  //        <5 sats  → 25m (poor)
+  //   3. If no satellite data either, return null so the caller uses its own
+  //      fallback (20.0m) — same as before, but now only triggered when we
+  //      genuinely have no data.
+  double? get gpsAccuracy {
+    if (gpsAccuracyM != null && gpsAccuracyM! > 0) return gpsAccuracyM;
+    final sats = satellites;
+    if (sats == null || sats <= 0) return null;
+    if (sats >= 9) return 5.0;
+    if (sats >= 7) return 8.0;
+    if (sats >= 5) return 15.0;
+    return 25.0;
+  }
+
+  // ── FIX-21: GPS time getters — return lastGpsTime, not null ──────────────
+  //
+  // live_tracking_screen._extractGpsFixTime() tries each of these fields in a
+  // try/catch and takes the first non-null DateTime. When all returned null,
+  // the function returned null and the app used DateTime.now() as the "GPS fix
+  // time". These getters now return the actual lastGpsTime stored in the model.
+
+  DateTime? get gpsTime       => lastGpsTime;
+  DateTime? get gpsFixTime    => lastGpsTime;
+  DateTime? get fixTime       => lastGpsTime;
+  DateTime? get lastGpsUpdate => lastGpsTime;
+  DateTime? get lastFixTime   => lastGpsTime;
+
+  String? get gpsTimeStr  => lastGpsTime?.toIso8601String();
+  String? get rawGpsTime  => lastGpsTime?.toIso8601String();
+  String? get deviceTime  => lastGpsTime?.toIso8601String();
+
+  // contactNumber — unused but kept for API compatibility
+  String? get contactNumber  => null;
 
   // ── formattedLocation ─────────────────────────────────────────────────────
   String get formattedLocation {
@@ -529,6 +531,20 @@ class VehicleModel {
                  ?? _str(data, 'address')
                  ?? _str(data, 'positionDetail');
 
+    // FIX-20: Parse gpsAccuracy from multiple backend field names.
+    double? parsedAccuracy;
+    final accRaw = data['accuracy'] ?? data['gpsAccuracy'] ?? data['gps_accuracy'];
+    if (accRaw != null) {
+      parsedAccuracy = _toDouble(accRaw);
+    }
+    if (parsedAccuracy == null || parsedAccuracy <= 0) {
+      final hdopRaw = data['hdop'] ?? data['HDOP'];
+      if (hdopRaw != null) {
+        final hdop = _toDouble(hdopRaw);
+        if (hdop != null && hdop > 0) parsedAccuracy = hdop * 5.0;
+      }
+    }
+
     return VehicleModel(
       id:         _str(data, 'id')   ?? _str(data, '_id') ??
                   DateTime.now().millisecondsSinceEpoch.toString(),
@@ -563,9 +579,11 @@ class VehicleModel {
       satellites:     _toInt(data['satellites']
                            ?? data['sats']
                            ?? data['sat']),
+      gpsAccuracyM:   parsedAccuracy,
       imei:    _str(data, 'imei'),
       simCard: _str(data, 'simCard') ?? _str(data, 'sim'),
       vin:     _str(data, 'vin'),
+      ownerId: _str(data, 'ownerId'), // FIX-22
       liveAddress:       null,   // NEVER from backend
       todayKmValue:      null,   // populated by copyWithAnalytics()
       engineHoursValue:  null,
@@ -576,8 +594,6 @@ class VehicleModel {
       tripCountValue:    null,
     );
   }
-
-  String? get contactNumber => null;
 
   // ── toMap ─────────────────────────────────────────────────────────────────
   Map<String, dynamic> toMap() => {
@@ -607,9 +623,11 @@ class VehicleModel {
     'batteryVoltage':    batteryVoltage,
     'ignitionOn':        ignitionOn,
     'satellites':        satellites,
+    'accuracy':          gpsAccuracyM,
     'imei':              imei,
     'simCard':           simCard,
     'vin':               vin,
+    'ownerId':           ownerId,           // FIX-22
     'todayKmValue':      todayKmValue,
     'engineHoursValue':  engineHoursValue,
     'idleHoursValue':    idleHoursValue,
@@ -646,9 +664,11 @@ class VehicleModel {
     double?            batteryVoltage,
     bool?              ignitionOn,
     int?               satellites,
+    double?            gpsAccuracyM,
     String?            imei,
     String?            simCard,
     String?            vin,
+    String?            ownerId,            // FIX-22
     String?            liveAddress,
   }) =>
       VehicleModel(
@@ -678,11 +698,12 @@ class VehicleModel {
         batteryVoltage:       batteryVoltage        ?? this.batteryVoltage,
         ignitionOn:           ignitionOn            ?? this.ignitionOn,
         satellites:           satellites            ?? this.satellites,
+        gpsAccuracyM:         gpsAccuracyM          ?? this.gpsAccuracyM,
         imei:                 imei                  ?? this.imei,
         simCard:              simCard               ?? this.simCard,
         vin:                  vin                   ?? this.vin,
+        ownerId:              ownerId               ?? this.ownerId,  // FIX-22
         liveAddress:          liveAddress           ?? this.liveAddress,
-        // Analytics unchanged by copyWith — use copyWithAnalytics() instead
         todayKmValue:      todayKmValue,
         engineHoursValue:  engineHoursValue,
         idleHoursValue:    idleHoursValue,
@@ -729,9 +750,11 @@ class VehicleModel {
         batteryVoltage:       batteryVoltage,
         ignitionOn:           ignitionOn,
         satellites:           satellites,
+        gpsAccuracyM:         gpsAccuracyM,
         imei:                 imei,
         simCard:              simCard,
         vin:                  vin,
+        ownerId:              ownerId,  // FIX-22
         liveAddress:          liveAddress,
         todayKmValue:      todayDistanceKm ?? todayKmValue,
         engineHoursValue:  engineHours     ?? engineHoursValue,
@@ -808,7 +831,6 @@ class VehicleModel {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // vehicleTypeColor
-// Used by live_tracking_screen.dart — colours match VehicleModel.vehicleColor
 // ─────────────────────────────────────────────────────────────────────────────
 Color vehicleTypeColor(String typeKey) {
   switch (typeKey.toLowerCase().trim()) {
@@ -826,8 +848,6 @@ Color vehicleTypeColor(String typeKey) {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VehicleImageWidget
-// Used by live_tracking_screen.dart. Replace body with your real asset/SVG.
-// Constructor signature must stay stable: (type, color, size, showGlow)
 // ─────────────────────────────────────────────────────────────────────────────
 class VehicleImageWidget extends StatelessWidget {
   final String type;

@@ -1,17 +1,11 @@
 // lib/screens/login_screen.dart
 //
-// NVIQ Fleet — Login Screen
+// NVIQ Fleet — Correct Login Flow
 //
-// ✅ Changes:
-//   1. Daily-session auto-login — if user logged in within the last 24 hours,
-//      skip the login screen entirely and go straight to /home.
-//   2. Referral code field is COLLAPSED BY DEFAULT — user taps "Have a referral
-//      code?" to expand it. Inside, they can type a code OR tap the QR icon to
-//      scan a QR code that contains the referral code.
-//   3. Complete referral flow: validate → save locally → apply after OTP verify.
-//   4. Share link works with or without a code (falls back to plain URL).
-//   5. testMode = false — uses real Firebase Phone Auth (free demo tier).
-//   6. Token null-check — navigates to /home ONLY after token is confirmed.
+// ✅ FLOW:
+//   1. First-time: Firebase OTP (registration) → Set PIN
+//   2. All future: PIN entry (no OTP) → Dashboard
+//   3. Forgot PIN: Use OTP again to reset PIN
 
 import 'dart:async';
 import 'dart:convert';
@@ -27,15 +21,16 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import '../services/firebase_service.dart';
 import '../services/api_service.dart';
 import '../services/referral_service.dart';
+import '../services/pin_service.dart';
 import '../config/server_config.dart';
+import 'pin_screen.dart';
+import 'dashboard_screen.dart';
 
-// ─────────────────────────────────────────────────────────────────────────────
-// UPDATE THIS to your real APK / Play Store URL:
-// ─────────────────────────────────────────────────────────────────────────────
 const String kApkDownloadUrl = 'https://nviq.app/download';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
+  
   @override
   State<LoginScreen> createState() => _LoginScreenState();
 }
@@ -43,7 +38,7 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen>
     with TickerProviderStateMixin {
 
-  // ── Colors ─────────────────────────────────────────────────────────────────
+  // ── Colors ────────────────────────────────────────────────────────────
   static const _bg    = Color(0xff08080c);
   static const _card  = Color(0xff111827);
   static const _blue  = Color(0xff3b82f6);
@@ -51,25 +46,23 @@ class _LoginScreenState extends State<LoginScreen>
   static const _glow  = Color(0xff1d4ed8);
   static const _green = Color(0xff10b981);
 
-  // ── SharedPrefs Keys ────────────────────────────────────────────────────────
+  // ── SharedPrefs Keys ──────────────────────────────────────────────────
   static const _kPendingReferral = 'pending_referral_code';
-  static const _kLastLoginTs     = 'last_login_timestamp_ms';
+  static const _kUserPhone       = 'user_phone'; // User's registered phone
+  static const _kUserRegistered  = 'user_registered'; // Has completed registration?
   static const _kAuthToken       = 'auth_token';
 
-  // 24 hours in milliseconds
-  static const _kSessionDuration = 24 * 60 * 60 * 1000;
-
-  // ── Controllers ────────────────────────────────────────────────────────────
+  // ── Controllers ───────────────────────────────────────────────────────
   final _phoneCtrl    = TextEditingController();
   final _referralCtrl = TextEditingController();
   final List<TextEditingController> _otpBoxes =
       List.generate(6, (_) => TextEditingController());
   final List<FocusNode> _otpFoci = List.generate(6, (_) => FocusNode());
 
-  // ── State ──────────────────────────────────────────────────────────────────
-  bool    _checkingSession  = true;
-  bool    _otpSent          = false;
-  bool    _loading          = false;
+  // ── State ─────────────────────────────────────────────────────────────
+  bool    _checkingRegistration = true; // On app start
+  bool    _otpSent              = false;
+  bool    _loading              = false;
 
   bool    _showReferral     = false;
   bool    _referralValid    = false;
@@ -94,7 +87,7 @@ class _LoginScreenState extends State<LoginScreen>
     )..repeat(reverse: true);
 
     _preWarmServer();
-    _checkDailySession();
+    _checkIfRegistered(); // Check if user already completed registration
   }
 
   @override
@@ -109,42 +102,105 @@ class _LoginScreenState extends State<LoginScreen>
     super.dispose();
   }
 
-  // ══════════════════════════════════════════════════════════════════════════
-  // DAILY SESSION AUTO-LOGIN
-  // ══════════════════════════════════════════════════════════════════════════
-  Future<void> _checkDailySession() async {
+  // ══════════════════════════════════════════════════════════════════════
+  // CHECK IF USER IS REGISTERED (Has completed OTP + PIN setup)
+  // ══════════════════════════════════════════════════════════════════════
+  
+  Future<void> _checkIfRegistered() async {
     try {
-      final prefs     = await SharedPreferences.getInstance();
-      final token     = prefs.getString(_kAuthToken) ?? '';
-      final lastLogin = prefs.getInt(_kLastLoginTs)  ?? 0;
-      final now       = DateTime.now().millisecondsSinceEpoch;
-      final age       = now - lastLogin;
+      final prefs = await SharedPreferences.getInstance();
+      final isRegistered = prefs.getBool(_kUserRegistered) ?? false;
+      final userPhone = prefs.getString(_kUserPhone) ?? '';
+      final token = prefs.getString(_kAuthToken) ?? '';
 
-      if (token.isNotEmpty && age < _kSessionDuration) {
-        await ApiService.saveToken(token);
-        if (mounted) {
-          Navigator.pushReplacementNamed(context, '/home');
+      // ── User is REGISTERED: Has PIN set ──────────────────────────────
+      if (isRegistered && userPhone.isNotEmpty && token.isNotEmpty) {
+        // Validate token with backend
+        final tokenValid = await _validateToken(token);
+        
+        if (!mounted) return;
+
+        if (tokenValid) {
+          // Token is still valid, route to PIN verify
+          await ApiService.saveToken(token);
+          
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(
+              builder: (_) => PinScreen(mode: PinMode.verify, phone: userPhone),
+            ),
+          );
           return;
+        } else {
+          // Token expired, clear registration and show login again
+          await prefs.remove(_kUserRegistered);
+          await prefs.remove(_kUserPhone);
+          await prefs.remove(_kAuthToken);
+          debugPrint('⚠️  Token expired. User must re-register with OTP.');
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('Error checking registration: $e');
+    }
 
+    // Fall through to registration screen (OTP input)
     if (mounted) {
-      setState(() => _checkingSession = false);
+      setState(() => _checkingRegistration = false);
       _loadPendingReferral();
     }
   }
 
-  Future<void> _persistSession(String token) async {
+  /// Validate stored token with backend
+  Future<bool> _validateToken(String token) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kAuthToken, token);
-      await prefs.setInt(_kLastLoginTs,
-          DateTime.now().millisecondsSinceEpoch);
-    } catch (_) {}
+      if (token.isEmpty) return false;
+
+      await ApiService.saveToken(token);
+
+      final response = await http.get(
+        Uri.parse('${ServerConfig.serverUrl}/api/auth/validate'),
+        headers: {
+          'Authorization': 'Bearer $token',
+          'ngrok-skip-browser-warning': 'true',
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      final isValid = response.statusCode == 200;
+      debugPrint(isValid ? '✅ Token valid' : '⚠️  Token expired');
+      return isValid;
+    } catch (e) {
+      debugPrint('Token validation error: $e');
+      return false;
+    }
   }
 
-  // ── Pre-fill referral from deep-link / saved prefs ────────────────────────
+  // ── Save registration data ────────────────────────────────────────────
+  Future<void> _saveRegistration(String token, String phone) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_kUserRegistered, true);
+      await prefs.setString(_kUserPhone, phone);
+      await prefs.setString(_kAuthToken, token);
+      debugPrint('✅ User registered and saved');
+    } catch (e) {
+      debugPrint('Error saving registration: $e');
+    }
+  }
+
+  // ── Clear registration (on logout/forgot PIN) ────────────────────────
+  Future<void> _clearRegistration() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_kUserRegistered);
+      await prefs.remove(_kUserPhone);
+      await prefs.remove(_kAuthToken);
+      debugPrint('✅ Registration cleared');
+    } catch (e) {
+      debugPrint('Error clearing registration: $e');
+    }
+  }
+
+  // ── Load pending referral ──────────────────────────────────────────────
   Future<void> _loadPendingReferral() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -154,10 +210,12 @@ class _LoginScreenState extends State<LoginScreen>
         setState(() => _showReferral = true);
         _validateReferralCode(saved);
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('Error loading referral: $e');
+    }
   }
 
-  // ── Debounced referral validation ─────────────────────────────────────────
+  // ── Validate referral code ─────────────────────────────────────────────
   void _onReferralChanged(String value) {
     setState(() {
       _referralValid = false;
@@ -184,7 +242,7 @@ class _LoginScreenState extends State<LoginScreen>
     });
   }
 
-  // ── QR Code Scanner ────────────────────────────────────────────────────────
+  // ── QR Code Scanner ────────────────────────────────────────────────────
   Future<void> _openQrScanner() async {
     final result = await Navigator.push<String>(
       context,
@@ -213,7 +271,7 @@ class _LoginScreenState extends State<LoginScreen>
     }
   }
 
-  // ── OTP helpers ────────────────────────────────────────────────────────────
+  // ── OTP helpers ────────────────────────────────────────────────────────
   String get _otp => _otpBoxes.map((c) => c.text).join();
   void _err(String? m) => setState(() => _error = m);
   void _clearError()   => setState(() => _error = null);
@@ -227,7 +285,7 @@ class _LoginScreenState extends State<LoginScreen>
     });
   }
 
-  // ── Server helpers ─────────────────────────────────────────────────────────
+  // ── Server helpers ─────────────────────────────────────────────────────
   Future<void> _preWarmServer() async {
     try {
       await http.get(
@@ -248,9 +306,7 @@ class _LoginScreenState extends State<LoginScreen>
     if (mounted) setState(() => _loadingMsg = '');
   }
 
-  // ── Fetch JWT from backend after Firebase OTP succeeds ────────────────────
-  // Uses /api/auth/phone-login — no paid Firebase tier needed.
-  // Firebase free demo tier handles OTP; backend just creates/finds the user.
+  // ── Fetch JWT from backend ─────────────────────────────────────────────
   Future<String?> _fetchToken({
     required String phone,
     required String name,
@@ -273,18 +329,15 @@ class _LoginScreenState extends State<LoginScreen>
       ).timeout(const Duration(seconds: 30));
 
       debugPrint('phone-login status: ${response.statusCode}');
-      debugPrint('phone-login body:   ${response.body}');
 
       final data = jsonDecode(response.body) as Map<String, dynamic>;
 
       if (data['success'] == true && data['token'] != null) {
         final token = data['token'] as String;
         await ApiService.saveToken(token);
-        await _persistSession(token);
         return token;
       }
 
-      // Surface the server error message in the UI
       final serverMsg = data['message'] as String? ?? 'Login failed';
       _err('Login failed — $serverMsg');
       return null;
@@ -297,7 +350,9 @@ class _LoginScreenState extends State<LoginScreen>
     }
   }
 
-  // ── Send OTP (Firebase free demo tier) ────────────────────────────────────
+  // ══════════════════════════════════════════════════════════════════════
+  // SEND OTP (Registration only - FIRST TIME)
+  // ══════════════════════════════════════════════════════════════════════
   Future<void> _sendOtp() async {
     final raw = _phoneCtrl.text.trim();
     if (raw.isEmpty)     { _err('Enter your phone number'); return; }
@@ -315,8 +370,7 @@ class _LoginScreenState extends State<LoginScreen>
     setState(() => _loading = true);
     await _ensureServerAwake();
 
-    // Firebase free demo tier: real SMS OTP is sent at no cost
-    // up to the daily quota. No Blaze plan required.
+    // ── Send Firebase OTP ──────────────────────────────────────────────
     await FirebaseService().sendPhoneOtp(
       phoneNumber: phone,
       onCodeSent: (vid) {
@@ -339,7 +393,9 @@ class _LoginScreenState extends State<LoginScreen>
     );
   }
 
-  // ── Verify OTP ─────────────────────────────────────────────────────────────
+  // ══════════════════════════════════════════════════════════════════════
+  // VERIFY OTP & ROUTE TO PIN SETUP (Registration complete)
+  // ══════════════════════════════════════════════════════════════════════
   Future<void> _verifyOtp() async {
     if (_otp.length < 6) { _err('Enter all 6 digits'); return; }
 
@@ -352,6 +408,7 @@ class _LoginScreenState extends State<LoginScreen>
 
       if (mounted) setState(() => _loadingMsg = 'Verifying…');
 
+      // ── Verify OTP with Firebase ──────────────────────────────────────
       final user = await FirebaseService().verifyOtpAndLogin(
         verificationId: _verId,
         otp: _otp,
@@ -365,7 +422,7 @@ class _LoginScreenState extends State<LoginScreen>
         return;
       }
 
-      // ── Get backend JWT ──────────────────────────────────────────────────
+      // ── Get JWT from backend ──────────────────────────────────────────
       final token = await _fetchToken(
         phone:       phone,
         name:        (user['displayName'] as String?) ?? 'User',
@@ -373,15 +430,25 @@ class _LoginScreenState extends State<LoginScreen>
       );
 
       if (!mounted) return;
-
-      // Only navigate if we actually got a token
-      if (token == null) return; // _fetchToken already set _error
+      if (token == null) return;
 
       await _applyPendingReferral(phone);
 
       if (!mounted) return;
+
+      // ── Save registration ─────────────────────────────────────────────
+      await _saveRegistration(token, phone);
+
+      if (!mounted) return;
       HapticFeedback.heavyImpact();
-      Navigator.pushReplacementNamed(context, '/home');
+
+      // ── ROUTE TO PIN SETUP (first-time registration) ─────────────────
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PinScreen(mode: PinMode.setup, phone: phone),
+        ),
+      );
 
     } catch (e) {
       final errMsg = e.toString().replaceAll('Exception:', '').trim();
@@ -391,7 +458,7 @@ class _LoginScreenState extends State<LoginScreen>
     }
   }
 
-  // ── Apply pending referral after login ─────────────────────────────────────
+  // ── Apply pending referral ─────────────────────────────────────────────
   Future<void> _applyPendingReferral(String phone) async {
     try {
       final prefs   = await SharedPreferences.getInstance();
@@ -400,14 +467,14 @@ class _LoginScreenState extends State<LoginScreen>
       final ok = await ReferralService.applyReferralCode(refCode, phone);
       if (ok) {
         await prefs.remove(_kPendingReferral);
-        debugPrint('✅ Referral code $refCode applied successfully');
+        debugPrint('✅ Referral applied');
       }
     } catch (e) {
-      debugPrint('applyPendingReferral error: $e');
+      debugPrint('Referral error: $e');
     }
   }
 
-  // ── Edit / Resend helpers ──────────────────────────────────────────────────
+  // ── Edit / Resend helpers ──────────────────────────────────────────────
   void _editPhoneNumber() {
     for (final c in _otpBoxes) c.clear();
     setState(() { _otpSent = false; _error = null; _resendTimer = 0; });
@@ -419,31 +486,25 @@ class _LoginScreenState extends State<LoginScreen>
     _sendOtp();
   }
 
-  // ── Share app link ──────────────────────────────────────────────────────────
+  // ── Share app ───────────────────────────────────────────────────────────
   void _shareApp() {
     final code = _referralCtrl.text.trim();
     final String shareText;
     if (code.isNotEmpty) {
       final link = '$kApkDownloadUrl?ref=${Uri.encodeComponent(code)}';
-      shareText  = '🚀 Manage your fleet smarter with NVIQ Fleet!\n\n'
-          'Download the app using my referral code: $code\n\n'
-          '👉 $link\n\n'
-          'Use my code at signup to get started!';
+      shareText  = '🚀 Manage your fleet with NVIQ!\n\nDownload: $link';
     } else {
-      shareText = '🚀 Manage your fleet smarter with NVIQ Fleet!\n\n'
-          '👉 $kApkDownloadUrl\n\n'
-          'Real-time GPS tracking for your vehicles.';
+      shareText = '🚀 Manage your fleet with NVIQ!\n\nDownload: $kApkDownloadUrl';
     }
-    Share.share(shareText,
-        subject: 'Track your fleet with NVIQ — Download the app');
+    Share.share(shareText, subject: 'Download NVIQ Fleet App');
   }
 
-  // ══════════════════════════════════════════════════════════════════════════
+  // ══════════════════════════════════════════════════════════════════════
   // BUILD
-  // ══════════════════════════════════════════════════════════════════════════
+  // ══════════════════════════════════════════════════════════════════════
   @override
   Widget build(BuildContext context) {
-    if (_checkingSession) return _splashLoader();
+    if (_checkingRegistration) return _splashLoader();
 
     return Scaffold(
       backgroundColor: _bg,
@@ -520,7 +581,8 @@ class _LoginScreenState extends State<LoginScreen>
     );
   }
 
-  // ── Splash ─────────────────────────────────────────────────────────────────
+  // ── UI Widgets ─────────────────────────────────────────────────────────
+
   Widget _splashLoader() => Scaffold(
     backgroundColor: _bg,
     body: Center(
@@ -551,8 +613,6 @@ class _LoginScreenState extends State<LoginScreen>
       ),
     ),
   );
-
-  // ── WIDGETS ────────────────────────────────────────────────────────────────
 
   Widget _background() => AnimatedBuilder(
     animation: _pulse,
@@ -1078,9 +1138,9 @@ class _LoginScreenState extends State<LoginScreen>
   );
 }
 
-// ══════════════════════════════════════════════════════════════════════════════
-// QR SCANNER SCREEN
-// ══════════════════════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════════════════
+// QR SCANNER
+// ══════════════════════════════════════════════════════════════════════════
 class _QrScannerScreen extends StatefulWidget {
   const _QrScannerScreen();
   @override
@@ -1157,7 +1217,7 @@ class _QrScannerScreenState extends State<_QrScannerScreen> {
                     color: _blue.withOpacity(0.3), width: 1),
               ),
               child: Text(
-                'Point camera at the referral QR code',
+                'Point camera at QR code',
                 style: GoogleFonts.poppins(
                     color: Colors.white.withOpacity(0.8),
                     fontSize: 13),
