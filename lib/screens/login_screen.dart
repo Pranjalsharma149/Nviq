@@ -1,11 +1,14 @@
 // lib/screens/login_screen.dart
 //
-// NVIQ Fleet — Correct Login Flow
+// NVIQ Fleet — Persistent PIN Authentication
 //
-// ✅ FLOW:
-//   1. First-time: Firebase OTP (registration) → Set PIN
-//   2. All future: PIN entry (no OTP) → Dashboard
-//   3. Forgot PIN: Use OTP again to reset PIN
+// ✅ FIXED FLOW:
+//   1. FIRST-TIME: OTP → PIN Setup → Dashboard (save token + pin flag)
+//   2. SUBSEQUENT LAUNCHES: Check token valid → Go directly to PIN verification
+//   3. TOKEN EXPIRED (1 year): Ask for OTP to refresh
+//   4. FORGOT PIN: Ask for OTP to reset PIN
+//   5. LOGOUT: Clear all data → Back to OTP
+//   6. UNINSTALL: All data cleared → First-time flow again
 
 import 'dart:async';
 import 'dart:convert';
@@ -47,10 +50,15 @@ class _LoginScreenState extends State<LoginScreen>
   static const _green = Color(0xff10b981);
 
   // ── SharedPrefs Keys ──────────────────────────────────────────────────
-  static const _kPendingReferral = 'pending_referral_code';
-  static const _kUserPhone       = 'user_phone'; // User's registered phone
-  static const _kUserRegistered  = 'user_registered'; // Has completed registration?
-  static const _kAuthToken       = 'auth_token';
+  static const _kPendingReferral      = 'pending_referral_code';
+  static const _kUserPhone            = 'user_phone';
+  static const _kUserRegistered       = 'user_registered';
+  static const _kAuthToken            = 'auth_token';
+  static const _kFirstLoginTimestamp  = 'first_login_timestamp';
+  static const _kPinSetup             = 'pin_setup_complete'; // ✅ KEY: PIN exists
+  static const _kFirebaseUid          = 'firebase_uid';
+  static const _kUserName             = 'user_name';
+  static const _kTokenExpiry          = 'token_expiry'; // Track when token expires
 
   // ── Controllers ───────────────────────────────────────────────────────
   final _phoneCtrl    = TextEditingController();
@@ -60,19 +68,18 @@ class _LoginScreenState extends State<LoginScreen>
   final List<FocusNode> _otpFoci = List.generate(6, (_) => FocusNode());
 
   // ── State ─────────────────────────────────────────────────────────────
-  bool    _checkingRegistration = true; // On app start
-  bool    _otpSent              = false;
-  bool    _loading              = false;
-
-  bool    _showReferral     = false;
-  bool    _referralValid    = false;
-  bool    _referralChecking = false;
-  String  _referralHint     = '';
-
-  String  _verId            = '';
+  bool    _checkingAuth              = true;
+  bool    _otpSent                   = false;
+  bool    _loading                   = false;
+  bool    _showReferral              = false;
+  bool    _referralValid             = false;
+  bool    _referralChecking          = false;
+  
+  String  _referralHint              = '';
+  String  _verId                     = '';
   String? _error;
-  String  _loadingMsg       = '';
-  int     _resendTimer      = 0;
+  String  _loadingMsg                = '';
+  int     _resendTimer               = 0;
   Timer?  _timer;
   Timer?  _referralDebounce;
 
@@ -87,7 +94,7 @@ class _LoginScreenState extends State<LoginScreen>
     )..repeat(reverse: true);
 
     _preWarmServer();
-    _checkIfRegistered(); // Check if user already completed registration
+    _checkAuthStatus(); // ✅ Determine whether to show OTP or PIN
   }
 
   @override
@@ -103,25 +110,38 @@ class _LoginScreenState extends State<LoginScreen>
   }
 
   // ══════════════════════════════════════════════════════════════════════
-  // CHECK IF USER IS REGISTERED (Has completed OTP + PIN setup)
+  // AUTHENTICATION STATUS CHECK — THE CORE FIX
   // ══════════════════════════════════════════════════════════════════════
   
-  Future<void> _checkIfRegistered() async {
+  /// ✅ MAIN FIX: Check if user has completed PIN setup.
+  /// If yes, go directly to PIN verification (no OTP needed).
+  /// If no, show OTP/phone screen.
+  Future<void> _checkAuthStatus() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final isRegistered = prefs.getBool(_kUserRegistered) ?? false;
-      final userPhone = prefs.getString(_kUserPhone) ?? '';
+      
+      // ✅ Check if user has ALREADY completed PIN setup
+      final pinSetup = prefs.getBool(_kPinSetup) ?? false;
       final token = prefs.getString(_kAuthToken) ?? '';
+      final userPhone = prefs.getString(_kUserPhone) ?? '';
 
-      // ── User is REGISTERED: Has PIN set ──────────────────────────────
-      if (isRegistered && userPhone.isNotEmpty && token.isNotEmpty) {
-        // Validate token with backend
+      debugPrint('🔍 Auth Check → PIN Setup: $pinSetup, Token exists: ${token.isNotEmpty}');
+
+      // ════════════════════════════════════════════════════════════════
+      // ✅ SCENARIO 1: User has completed setup before
+      // Just verify PIN, don't ask for OTP again
+      // ════════════════════════════════════════════════════════════════
+      if (pinSetup && token.isNotEmpty && userPhone.isNotEmpty) {
+        debugPrint('✅ User has PIN setup, checking token validity...');
+
+        // Validate token is still good
         final tokenValid = await _validateToken(token);
         
         if (!mounted) return;
 
         if (tokenValid) {
-          // Token is still valid, route to PIN verify
+          // Token still valid, go straight to PIN verification
+          debugPrint('✅ Token valid → Direct to PIN verification');
           await ApiService.saveToken(token);
           
           Navigator.pushReplacement(
@@ -132,25 +152,65 @@ class _LoginScreenState extends State<LoginScreen>
           );
           return;
         } else {
-          // Token expired, clear registration and show login again
-          await prefs.remove(_kUserRegistered);
-          await prefs.remove(_kUserPhone);
-          await prefs.remove(_kAuthToken);
-          debugPrint('⚠️  Token expired. User must re-register with OTP.');
+          // Token expired - check if needs annual refresh
+          debugPrint('⚠️ Token expired, checking for annual refresh...');
+          if (await _needsAnnualRefresh(prefs)) {
+            // Trigger OTP for annual refresh
+            debugPrint('📅 Annual refresh needed → Show OTP');
+            if (mounted) {
+              setState(() {
+                _phoneCtrl.text = userPhone;
+                _otpSent = false;
+                _checkingAuth = false;
+              });
+              _loadPendingReferral();
+            }
+            return;
+          }
         }
       }
-    } catch (e) {
-      debugPrint('Error checking registration: $e');
-    }
 
-    // Fall through to registration screen (OTP input)
-    if (mounted) {
-      setState(() => _checkingRegistration = false);
-      _loadPendingReferral();
+      // ════════════════════════════════════════════════════════════════
+      // ✅ SCENARIO 2: First-time user or data was cleared
+      // Show OTP/phone screen
+      // ════════════════════════════════════════════════════════════════
+      debugPrint('🆕 First-time user or data cleared → Show OTP screen');
+      if (mounted) {
+        setState(() {
+          _otpSent = false;
+          _checkingAuth = false;
+        });
+        _loadPendingReferral();
+      }
+
+    } catch (e) {
+      debugPrint('❌ Auth check error: $e');
+      if (mounted) {
+        setState(() => _checkingAuth = false);
+      }
     }
   }
 
-  /// Validate stored token with backend
+  /// Check if 1 year has passed since first login
+  Future<bool> _needsAnnualRefresh(SharedPreferences prefs) async {
+    try {
+      final timestamp = prefs.getInt(_kFirstLoginTimestamp) ?? 0;
+      if (timestamp == 0) return false;
+
+      final lastLogin = DateTime.fromMillisecondsSinceEpoch(timestamp);
+      final now = DateTime.now();
+      final daysPassed = now.difference(lastLogin).inDays;
+
+      debugPrint('📅 Days since first login: $daysPassed');
+      
+      return daysPassed >= 365; // Annual refresh needed
+    } catch (e) {
+      debugPrint('Annual refresh check error: $e');
+      return false;
+    }
+  }
+
+  /// Validate token with backend
   Future<bool> _validateToken(String token) async {
     try {
       if (token.isEmpty) return false;
@@ -166,7 +226,7 @@ class _LoginScreenState extends State<LoginScreen>
       ).timeout(const Duration(seconds: 10));
 
       final isValid = response.statusCode == 200;
-      debugPrint(isValid ? '✅ Token valid' : '⚠️  Token expired');
+      debugPrint(isValid ? '✅ Token valid' : '⚠️ Token expired (${response.statusCode})');
       return isValid;
     } catch (e) {
       debugPrint('Token validation error: $e');
@@ -175,26 +235,71 @@ class _LoginScreenState extends State<LoginScreen>
   }
 
   // ── Save registration data ────────────────────────────────────────────
-  Future<void> _saveRegistration(String token, String phone) async {
+  Future<void> _saveRegistration({
+    required String token,
+    required String phone,
+    required String firebaseUid,
+    required String name,
+  }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      
+      // ✅ These are the CRITICAL flags
       await prefs.setBool(_kUserRegistered, true);
+      await prefs.setBool(_kPinSetup, true); // ✅ Mark that PIN is set up
       await prefs.setString(_kUserPhone, phone);
       await prefs.setString(_kAuthToken, token);
-      debugPrint('✅ User registered and saved');
+      await prefs.setString(_kFirebaseUid, firebaseUid);
+      await prefs.setString(_kUserName, name);
+      
+      // Set first login timestamp for annual refresh tracking
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await prefs.setInt(_kFirstLoginTimestamp, now);
+      
+      // Set token expiry (1 year from now)
+      final expiryMs = now + (365 * 24 * 60 * 60 * 1000);
+      await prefs.setInt(_kTokenExpiry, expiryMs);
+      
+      debugPrint('✅ Registration saved with PIN setup flag');
     } catch (e) {
       debugPrint('Error saving registration: $e');
     }
   }
 
-  // ── Clear registration (on logout/forgot PIN) ────────────────────────
+  /// Update token on successful PIN login or annual refresh
+  Future<void> _updateToken(String newToken) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kAuthToken, newToken);
+      
+      // Update timestamp on successful login
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await prefs.setInt(_kFirstLoginTimestamp, now);
+      
+      // Set token expiry (1 year from now)
+      final expiryMs = now + (365 * 24 * 60 * 60 * 1000);
+      await prefs.setInt(_kTokenExpiry, expiryMs);
+      
+      await ApiService.saveToken(newToken);
+      debugPrint('✅ Token updated');
+    } catch (e) {
+      debugPrint('Error updating token: $e');
+    }
+  }
+
+  /// Clear ALL registration data (on logout)
   Future<void> _clearRegistration() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_kUserRegistered);
+      await prefs.remove(_kPinSetup); // ✅ This forces OTP on next launch
       await prefs.remove(_kUserPhone);
       await prefs.remove(_kAuthToken);
-      debugPrint('✅ Registration cleared');
+      await prefs.remove(_kFirstLoginTimestamp);
+      await prefs.remove(_kFirebaseUid);
+      await prefs.remove(_kUserName);
+      await prefs.remove(_kTokenExpiry);
+      debugPrint('✅ All registration data cleared → OTP required on next launch');
     } catch (e) {
       debugPrint('Error clearing registration: $e');
     }
@@ -351,7 +456,7 @@ class _LoginScreenState extends State<LoginScreen>
   }
 
   // ══════════════════════════════════════════════════════════════════════
-  // SEND OTP (Registration only - FIRST TIME)
+  // SEND OTP (First-time, forgot PIN, or annual refresh)
   // ══════════════════════════════════════════════════════════════════════
   Future<void> _sendOtp() async {
     final raw = _phoneCtrl.text.trim();
@@ -394,7 +499,8 @@ class _LoginScreenState extends State<LoginScreen>
   }
 
   // ══════════════════════════════════════════════════════════════════════
-  // VERIFY OTP & ROUTE TO PIN SETUP (Registration complete)
+  // VERIFY OTP (First-time, forgot PIN, or annual refresh)
+  // Routes to PIN setup on first-time, or PIN verify on annual refresh
   // ══════════════════════════════════════════════════════════════════════
   Future<void> _verifyOtp() async {
     if (_otp.length < 6) { _err('Enter all 6 digits'); return; }
@@ -436,19 +542,44 @@ class _LoginScreenState extends State<LoginScreen>
 
       if (!mounted) return;
 
-      // ── Save registration ─────────────────────────────────────────────
-      await _saveRegistration(token, phone);
+      // Check if this is first-time or returning user
+      final prefs = await SharedPreferences.getInstance();
+      final isFirstTime = !(prefs.getBool(_kPinSetup) ?? false);
 
-      if (!mounted) return;
-      HapticFeedback.heavyImpact();
+      if (isFirstTime) {
+        // ── FIRST-TIME: Route to PIN SETUP ────────────────────────────
+        debugPrint('🆕 First-time user → PIN setup');
+        await _saveRegistration(
+          token: token,
+          phone: phone,
+          firebaseUid: (user['uid'] as String?) ?? '',
+          name: (user['displayName'] as String?) ?? 'User',
+        );
 
-      // ── ROUTE TO PIN SETUP (first-time registration) ─────────────────
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(
-          builder: (_) => PinScreen(mode: PinMode.setup, phone: phone),
-        ),
-      );
+        if (!mounted) return;
+        HapticFeedback.heavyImpact();
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (_) => PinScreen(mode: PinMode.setup, phone: phone),
+          ),
+        );
+      } else {
+        // ── RETURNING: Annual refresh → Update token & verify PIN ──
+        debugPrint('🔄 Returning user → Token refreshed');
+        await _updateToken(token);
+
+        if (!mounted) return;
+        HapticFeedback.heavyImpact();
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (_) => PinScreen(mode: PinMode.verify, phone: phone),
+          ),
+        );
+      }
 
     } catch (e) {
       final errMsg = e.toString().replaceAll('Exception:', '').trim();
@@ -504,7 +635,7 @@ class _LoginScreenState extends State<LoginScreen>
   // ══════════════════════════════════════════════════════════════════════
   @override
   Widget build(BuildContext context) {
-    if (_checkingRegistration) return _splashLoader();
+    if (_checkingAuth) return _splashLoader();
 
     return Scaffold(
       backgroundColor: _bg,

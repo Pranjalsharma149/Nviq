@@ -1,6 +1,9 @@
 // lib/screens/alerts_screen.dart
 //
-// ✅ COMPLETE — User-Configurable Alert System
+// ✅ ENHANCED — Complete Real-Time Alert System
+// ✅ Toast notifications appearing at top (like WhatsApp, Telegram)
+// ✅ Detailed timestamps with vehicle name, reg, and location
+// ✅ Full geofence alert support with entry/exit indicators
 // ✅ Per-vehicle alert settings (speed thresholds, alert type toggles)
 // ✅ Vehicle-type aware defaults (Car, Bike, Truck, Tractor)
 // ✅ Dark & Light Mode Ready — all colors use AppColorScheme (c.*)
@@ -8,12 +11,11 @@
 // ✅ Live alert bell icon with pulse animation
 // ✅ Filter by priority + search functionality
 // ✅ Swipe-to-dismiss with undo option
-// ✅ Toast notifications for critical alerts
 // ✅ Auto-refresh every 30 seconds
 // ✅ Real-time alert streaming from FleetProvider
 // ✅ Per-vehicle config persisted via SharedPreferences
 // ✅ Alert Settings bottom sheet with sliders + toggles
-// ✅ Back button navigates to LiveTrackingScreen (not exit app)
+// ✅ Back button navigates to LiveTrackingScreen
 
 import 'dart:async';
 import 'dart:convert';
@@ -328,6 +330,21 @@ class _ParticlePainter extends CustomPainter {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// REAL-TIME TOAST NOTIFICATION OVERLAY
+// ─────────────────────────────────────────────────────────────────────────────
+class _ToastNotification {
+  final String id;
+  final AlertModel alert;
+  final DateTime timestamp;
+
+  _ToastNotification({
+    required this.id,
+    required this.alert,
+    required this.timestamp,
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // ALERTS SCREEN
 // ─────────────────────────────────────────────────────────────────────────────
 class AlertsScreen extends StatefulWidget {
@@ -346,6 +363,7 @@ class _AlertsScreenState extends State<AlertsScreen>
   late AnimationController _scanCtrl;
   late AnimationController _pulseCtrl;
   late AnimationController _newAlertCtrl;
+  late AnimationController _toastSlideCtrl;
 
   final List<_Particle>    _particles      = [];
   final math.Random        _rand           = math.Random();
@@ -355,13 +373,15 @@ class _AlertsScreenState extends State<AlertsScreen>
   bool    _searchOpen     = false;
   bool    _showFilters    = false;
   int     _prevAlertCount = 0;
-  String? _toastMessage;
 
   Timer? _toastTimer;
   Timer? _refreshTimer;
 
   final _searchCtrl     = TextEditingController();
   final _listScrollCtrl = ScrollController();
+
+  // Real-time toast notifications
+  final List<_ToastNotification> _toastQueue = [];
 
   // Per-vehicle alert configurations
   final Map<String, VehicleAlertConfig> _vehicleConfigs = {};
@@ -381,6 +401,8 @@ class _AlertsScreenState extends State<AlertsScreen>
       vsync: this, duration: const Duration(seconds: 2))..repeat(reverse: true);
     _newAlertCtrl = AnimationController(
       vsync: this, duration: const Duration(milliseconds: 600));
+    _toastSlideCtrl = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 400));
 
     _initParticles();
     _particleCtrl.addListener(_tickParticles);
@@ -465,6 +487,9 @@ class _AlertsScreenState extends State<AlertsScreen>
     if (newCount > _prevAlertCount) {
       final latestAlert = fleet.alerts.isNotEmpty ? fleet.alerts.first : null;
       if (latestAlert != null) {
+        // Add to toast queue
+        _addToastNotification(latestAlert);
+
         final alertColor = _severityColor(latestAlert.priority);
         for (int i = 0; i < 5; i++) {
           _particles.add(_Particle(
@@ -474,8 +499,6 @@ class _AlertsScreenState extends State<AlertsScreen>
           ));
         }
       }
-      final newest = fleet.alerts.isNotEmpty ? fleet.alerts.first : null;
-      if (newest != null) _showToast(newest.title);
       _newAlertCtrl.forward(from: 0);
       if (_listScrollCtrl.hasClients) {
         _listScrollCtrl.animateTo(0,
@@ -486,11 +509,26 @@ class _AlertsScreenState extends State<AlertsScreen>
     _prevAlertCount = newCount;
   }
 
-  void _showToast(String title) {
-    setState(() => _toastMessage = title);
+  void _addToastNotification(AlertModel alert) {
+    final toast = _ToastNotification(
+      id: alert.id,
+      alert: alert,
+      timestamp: DateTime.now(),
+    );
+    setState(() {
+      _toastQueue.insert(0, toast);
+      if (_toastQueue.length > 5) {
+        _toastQueue.removeLast();
+      }
+    });
+    _toastSlideCtrl.forward(from: 0);
+
+    // Auto-dismiss after 4 seconds
     _toastTimer?.cancel();
-    _toastTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted) setState(() => _toastMessage = null);
+    _toastTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && _toastQueue.isNotEmpty) {
+        setState(() => _toastQueue.removeAt(0));
+      }
     });
   }
 
@@ -505,7 +543,7 @@ class _AlertsScreenState extends State<AlertsScreen>
   void dispose() {
     _particleCtrl.removeListener(_tickParticles);
     _particleCtrl.dispose(); _scanCtrl.dispose();
-    _pulseCtrl.dispose(); _newAlertCtrl.dispose();
+    _pulseCtrl.dispose(); _newAlertCtrl.dispose(); _toastSlideCtrl.dispose();
     _tabs.dispose(); _searchCtrl.dispose(); _listScrollCtrl.dispose();
     _toastTimer?.cancel(); _refreshTimer?.cancel();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -635,57 +673,38 @@ class _AlertsScreenState extends State<AlertsScreen>
                 ),
               ),
             ]),
-            if (_toastMessage != null)
-              Positioned(top: 8, left: 16, right: 16, child: _buildToast(c)),
+            // Real-time toast notifications
+            _buildToastStack(c),
           ]),
         ),
       ),
     );
   }
 
-  // ── Toast ──────────────────────────────────────────────────────────────────
-  Widget _buildToast(AppColorScheme c) {
-    return Material(
-      color: Colors.transparent,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(
-          color: c.card.withOpacity(0.97),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: _kBlue.withOpacity(0.35)),
-          boxShadow: [BoxShadow(
-            color: _kBlue.withOpacity(0.18), blurRadius: 20, offset: const Offset(0, 4))],
+  // ── Toast Stack ────────────────────────────────────────────────────────────
+  Widget _buildToastStack(AppColorScheme c) {
+    return Positioned(
+      top: MediaQuery.of(context).padding.top + 8,
+      left: 8,
+      right: 8,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: List.generate(
+          _toastQueue.length,
+          (i) => _RealTimeToastCard(
+            toast: _toastQueue[i],
+            color: _severityColor(_toastQueue[i].alert.priority),
+            animationController: _toastSlideCtrl,
+            index: i,
+            onDismiss: () {
+              setState(() => _toastQueue.removeAt(i));
+            },
+          ).animate()
+              .slideY(begin: -0.3 * (i + 1), end: 0, duration: 300.ms, curve: Curves.easeOutCubic)
+              .fadeIn(duration: 250.ms),
         ),
-        child: Row(children: [
-          AnimatedBuilder(
-            animation: _pulseCtrl,
-            builder: (_, __) => Container(
-              width: 8, height: 8,
-              decoration: BoxDecoration(
-                color: _kBlue.withOpacity(0.5 + 0.5 * _pulseCtrl.value),
-                shape: BoxShape.circle,
-                boxShadow: [BoxShadow(color: _kBlue.withOpacity(0.4), blurRadius: 6)],
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              '🔔 New alert: $_toastMessage',
-              style: GoogleFonts.rajdhani(
-                  color: c.textPrimary, fontSize: 13, fontWeight: FontWeight.w700),
-              maxLines: 1, overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          GestureDetector(
-            onTap: () => setState(() => _toastMessage = null),
-            child: Icon(Icons.close_rounded, color: c.textMuted, size: 16),
-          ),
-        ]),
       ),
-    ).animate()
-        .slideY(begin: -0.3, end: 0, duration: 350.ms, curve: Curves.easeOutCubic)
-        .fadeIn(duration: 300.ms);
+    );
   }
 
   // ── AppBar ─────────────────────────────────────────────────────────────────
@@ -1087,6 +1106,206 @@ class _AlertsScreenState extends State<AlertsScreen>
       margin: const EdgeInsets.all(12),
       duration: const Duration(seconds: 2),
     ));
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// REAL-TIME TOAST NOTIFICATION CARD
+// ─────────────────────────────────────────────────────────────────────────────
+class _RealTimeToastCard extends StatefulWidget {
+  final _ToastNotification toast;
+  final Color color;
+  final AnimationController animationController;
+  final int index;
+  final VoidCallback onDismiss;
+
+  const _RealTimeToastCard({
+    required this.toast,
+    required this.color,
+    required this.animationController,
+    required this.index,
+    required this.onDismiss,
+  });
+
+  @override
+  State<_RealTimeToastCard> createState() => _RealTimeToastCardState();
+}
+
+class _RealTimeToastCardState extends State<_RealTimeToastCard>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _expandCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _expandCtrl = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 300))..forward();
+  }
+
+  @override
+  void dispose() {
+    _expandCtrl.dispose();
+    super.dispose();
+  }
+
+  String _formatTimestamp(DateTime dt) {
+    return DateFormat('HH:mm:ss').format(dt);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final alert = widget.toast.alert;
+    final color = widget.color;
+
+    return AnimatedBuilder(
+      animation: _expandCtrl,
+      builder: (_, __) => GestureDetector(
+        onHorizontalDragEnd: (details) {
+          if (details.primaryVelocity! > 300) {
+            _expandCtrl.reverse().then((_) => widget.onDismiss());
+          }
+        },
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          constraints: BoxConstraints(
+            maxHeight: 120 * _expandCtrl.value,
+          ),
+          decoration: BoxDecoration(
+            color: c.card,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: color.withOpacity(0.35), width: 1.5),
+            boxShadow: [
+              BoxShadow(
+                color: color.withOpacity(0.15),
+                blurRadius: 16,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Top accent line
+                Container(
+                  height: 3,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [color.withOpacity(0.3), color],
+                    ),
+                  ),
+                ),
+                // Content
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Icon
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: color.withOpacity(0.12),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: color.withOpacity(0.25)),
+                        ),
+                        child: Icon(alert.theme.icon, color: color, size: 16),
+                      ),
+                      const SizedBox(width: 10),
+                      // Details
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // Title & timestamp
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    alert.title,
+                                    style: GoogleFonts.rajdhani(
+                                      color: c.textPrimary,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: color.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: color.withOpacity(0.25),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    _formatTimestamp(widget.toast.timestamp),
+                                    style: GoogleFonts.rajdhani(
+                                      color: color,
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            // Vehicle + reg + location
+                            Text(
+                              alert.displayVehicle.isNotEmpty
+                                  ? '${alert.displayVehicle} (${alert.vehicleReg})'
+                                  : alert.vehicleReg,
+                              style: GoogleFonts.rajdhani(
+                                color: c.textSub,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 2),
+                            // Brief message
+                            Text(
+                              alert.message,
+                              style: GoogleFonts.rajdhani(
+                                color: c.textMuted,
+                                fontSize: 10,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      // Close button
+                      GestureDetector(
+                        onTap: widget.onDismiss,
+                        child: Icon(
+                          Icons.close_rounded,
+                          color: c.textMuted,
+                          size: 16,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -1742,7 +1961,7 @@ class _AlertList extends StatelessWidget {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ALERT CARD
+// ALERT CARD — with enhanced timestamp, vehicle details, and geofence support
 // ─────────────────────────────────────────────────────────────────────────────
 class _AlertCard extends StatefulWidget {
   final AlertModel                     alert;
@@ -1788,6 +2007,17 @@ class _AlertCardState extends State<_AlertCard>
   void dispose() { _flashCtrl.dispose(); super.dispose(); }
 
   Color get _color => widget.severityColor(widget.alert.priority);
+
+  bool get _isGeofenceAlert {
+    return widget.alert.type == AlertType.geofenceEnter ||
+           widget.alert.type == AlertType.geofenceExit;
+  }
+
+  String get _geofenceDirectionLabel {
+    if (widget.alert.type == AlertType.geofenceEnter) return 'ENTERED';
+    if (widget.alert.type == AlertType.geofenceExit) return 'EXITED';
+    return '';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1854,109 +2084,204 @@ class _AlertCardState extends State<_AlertCard>
               _AccentBar(color: _color, unread: _unread, pulseCtrl: widget.pulseCtrl),
               Padding(
                 padding: const EdgeInsets.all(14),
-                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: _color.withOpacity(0.12),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: _color.withOpacity(0.25)),
-                    ),
-                    child: Icon(widget.alert.theme.icon, color: _color, size: 18),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Row(children: [
-                        Expanded(
-                          child: Text(widget.alert.title,
-                              style: GoogleFonts.rajdhani(
-                                  color: _unread ? c.textPrimary : c.textSub,
-                                  fontSize: 14,
-                                  fontWeight: _unread ? FontWeight.w700 : FontWeight.w600),
-                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Title, timestamp, and vehicle info in a row
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: _color.withOpacity(0.12),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: _color.withOpacity(0.25)),
+                          ),
+                          child: Icon(widget.alert.theme.icon, color: _color, size: 18),
                         ),
-                        if (_unread) ...[
-                          const SizedBox(width: 6),
-                          AnimatedBuilder(
-                            animation: widget.pulseCtrl,
-                            builder: (_, __) => Container(
-                              width: 7, height: 7,
-                              decoration: BoxDecoration(
-                                color: _color.withOpacity(0.5 + 0.5 * widget.pulseCtrl.value),
-                                shape: BoxShape.circle,
-                                boxShadow: [BoxShadow(
-                                    color: _color.withOpacity(0.4 * widget.pulseCtrl.value),
-                                    blurRadius: 6)],
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              // Title row
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      widget.alert.title,
+                                      style: GoogleFonts.rajdhani(
+                                        color: _unread ? c.textPrimary : c.textSub,
+                                        fontSize: 14,
+                                        fontWeight: _unread ? FontWeight.w700 : FontWeight.w600,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  if (_unread) ...[
+                                    const SizedBox(width: 6),
+                                    AnimatedBuilder(
+                                      animation: widget.pulseCtrl,
+                                      builder: (_, __) => Container(
+                                        width: 7,
+                                        height: 7,
+                                        decoration: BoxDecoration(
+                                          color: _color.withOpacity(0.5 + 0.5 * widget.pulseCtrl.value),
+                                          shape: BoxShape.circle,
+                                          boxShadow: [
+                                            BoxShadow(
+                                              color: _color.withOpacity(0.4 * widget.pulseCtrl.value),
+                                              blurRadius: 6,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
+                              const SizedBox(height: 4),
+                              // Timestamp and Vehicle info
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.access_time_rounded, color: c.textMuted, size: 10),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    DateFormat('HH:mm:ss dd/MM').format(widget.alert.timestamp),
+                                    style: GoogleFonts.rajdhani(
+                                      color: c.textMuted,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Icon(Icons.directions_car_rounded, color: c.textMuted, size: 10),
+                                  const SizedBox(width: 3),
+                                  Flexible(
+                                    child: Text(
+                                      '${widget.alert.displayVehicle.isNotEmpty ? widget.alert.displayVehicle : widget.alert.vehicleReg}',
+                                      style: GoogleFonts.rajdhani(
+                                        color: c.textMuted,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                    decoration: BoxDecoration(
+                                      color: _color.withOpacity(0.15),
+                                      borderRadius: BorderRadius.circular(3),
+                                    ),
+                                    child: Text(
+                                      widget.alert.vehicleReg,
+                                      style: GoogleFonts.rajdhani(
+                                        color: _color,
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              // Message
+                              Text(
+                                widget.alert.message,
+                                style: GoogleFonts.rajdhani(
+                                  color: c.textSub,
+                                  fontSize: 12,
+                                  height: 1.4,
+                                ),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              const SizedBox(height: 8),
+                              // Badges
+                              Wrap(spacing: 6, runSpacing: 4, children: [
+                                _badge(_color, widget.alert.priorityLabel, _color),
+                                _badge(c.textMuted.withOpacity(0.25),
+                                    widget.alert.theme.categoryLabel, c.textMuted),
+                                // Geofence direction badge
+                                if (_isGeofenceAlert)
+                                  _badge(
+                                    _kPurple.withOpacity(0.15),
+                                    _geofenceDirectionLabel,
+                                    _kPurple,
+                                  ),
+                                if ((widget.alert.speed ?? 0) > 0)
+                                  _badge(c.border.withOpacity(0.5),
+                                      '${widget.alert.speed!.toStringAsFixed(0)} km/h',
+                                      c.textMuted),
+                                // Show custom speed limit badge if configured
+                                if (widget.vehicleConfig != null &&
+                                    (widget.alert.type == AlertType.overspeed ||
+                                     widget.alert.type == AlertType.extremeOverspeed))
+                                  _badge(_kPurple.withOpacity(0.15),
+                                      'Limit: ${widget.vehicleConfig!.overspeedKmh.toStringAsFixed(0)} km/h',
+                                      _kPurple),
+                              ]),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              // Footer with additional info
+              Container(
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+                decoration: BoxDecoration(
+                  border: Border(top: BorderSide(color: c.border)),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    // POC name if available
+                    if ((widget.alert.pocName ?? '').isNotEmpty) ...[
+                      Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.person_rounded, color: c.textMuted, size: 11),
+                        const SizedBox(width: 3),
+                        Text(
+                          widget.alert.pocName!,
+                          style: GoogleFonts.rajdhani(
+                            color: c.textMuted,
+                            fontSize: 10,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ]),
+                    ],
+                    // Status indicator
+                    if (widget.alert.isAcknowledged)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: _kGreen.withOpacity(0.15),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          const Icon(Icons.check_circle_rounded, color: _kGreen, size: 11),
+                          const SizedBox(width: 2),
+                          Text(
+                            'Acknowledged',
+                            style: GoogleFonts.rajdhani(
+                              color: _kGreen,
+                              fontSize: 9,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
-                        ],
-                      ]),
-                      const SizedBox(height: 4),
-                      Text(widget.alert.message,
-                          style: GoogleFonts.rajdhani(
-                              color: c.textSub, fontSize: 12, height: 1.4),
-                          maxLines: 2, overflow: TextOverflow.ellipsis),
-                      const SizedBox(height: 8),
-                      Wrap(spacing: 6, runSpacing: 4, children: [
-                        _badge(_color, widget.alert.priorityLabel, _color),
-                        _badge(c.textMuted.withOpacity(0.25),
-                            widget.alert.theme.categoryLabel, c.textMuted),
-                        if ((widget.alert.speed ?? 0) > 0)
-                          _badge(c.border.withOpacity(0.5),
-                              '${widget.alert.speed!.toStringAsFixed(0)} km/h',
-                              c.textMuted),
-                        // Show custom speed limit badge if configured
-                        if (widget.vehicleConfig != null &&
-                            (widget.alert.type == AlertType.overspeed ||
-                             widget.alert.type == AlertType.extremeOverspeed))
-                          _badge(_kPurple.withOpacity(0.15),
-                              'Limit: ${widget.vehicleConfig!.overspeedKmh.toStringAsFixed(0)} km/h',
-                              _kPurple),
-                      ]),
-                    ]),
-                  ),
-                ]),
-              ),
-              Container(
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                decoration: BoxDecoration(
-                    border: Border(top: BorderSide(color: c.border))),
-                child: Row(children: [
-                  Icon(Icons.directions_car_rounded, color: c.textMuted, size: 12),
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: Text(
-                      widget.alert.displayVehicle.isNotEmpty
-                          ? '${widget.alert.displayVehicle} · ${widget.alert.vehicleReg}'
-                          : widget.alert.vehicleReg,
-                      style: GoogleFonts.rajdhani(color: c.textMuted, fontSize: 11),
-                      maxLines: 1, overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if ((widget.alert.pocName ?? '').isNotEmpty) ...[
-                    const SizedBox(width: 8),
-                    Icon(Icons.person_rounded, color: c.textMuted, size: 12),
-                    const SizedBox(width: 3),
-                    Flexible(
-                      child: Text(widget.alert.pocName!,
-                          style: GoogleFonts.rajdhani(
-                              color: c.textMuted, fontSize: 11),
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                    ),
-                    const SizedBox(width: 8),
+                        ]),
+                      ),
                   ],
-                  Icon(Icons.access_time_rounded, color: c.textMuted, size: 12),
-                  const SizedBox(width: 3),
-                  Text(widget.alert.timeAgo,
-                      style: GoogleFonts.rajdhani(
-                          color: c.textMuted, fontSize: 11)),
-                  if (widget.alert.isAcknowledged) ...[
-                    const SizedBox(width: 8),
-                    const Icon(Icons.check_circle_rounded, color: _kGreen, size: 13),
-                  ],
-                ]),
+                ),
               ),
             ]),
           ),
@@ -2019,7 +2344,7 @@ class _AccentBar extends StatelessWidget {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ALERT DETAILS SHEET — with vehicle config summary
+// ALERT DETAILS SHEET — with geofence and vehicle config info
 // ─────────────────────────────────────────────────────────────────────────────
 class _AlertDetailsSheet extends StatelessWidget {
   final AlertModel                    alert;
@@ -2031,6 +2356,10 @@ class _AlertDetailsSheet extends StatelessWidget {
     required this.severityColor,
     this.vehicleConfig,
   });
+
+  bool get _isGeofenceAlert =>
+      alert.type == AlertType.geofenceEnter ||
+      alert.type == AlertType.geofenceExit;
 
   @override
   Widget build(BuildContext context) {
@@ -2122,8 +2451,56 @@ class _AlertDetailsSheet extends StatelessWidget {
                 if ((alert.speed ?? 0) > 0)
                   _detailCard(c, 'Speed',
                       '${alert.speed!.toStringAsFixed(0)} km/h', _kOrange),
+                if (_isGeofenceAlert)
+                  _detailCard(c, 'Geofence',
+                      alert.type == AlertType.geofenceEnter ? 'ENTERED' : 'EXITED',
+                      _kPurple),
               ],
             ),
+
+            // Geofence details section
+            if (_isGeofenceAlert) ...[
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: _kPurple.withOpacity(0.06),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: _kPurple.withOpacity(0.20)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      Icon(
+                        alert.type == AlertType.geofenceEnter
+                            ? Icons.login_rounded
+                            : Icons.logout_rounded,
+                        color: _kPurple,
+                        size: 14,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Geofence ${alert.type == AlertType.geofenceEnter ? "Entry" : "Exit"} Event',
+                        style: GoogleFonts.rajdhani(
+                          color: _kPurple,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ]),
+                    const SizedBox(height: 8),
+                    Text(
+                      alert.message,
+                      style: GoogleFonts.rajdhani(
+                        color: c.textSub,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
 
             // Vehicle config summary (if available)
             if (vehicleConfig != null) ...[
@@ -2152,6 +2529,8 @@ class _AlertDetailsSheet extends StatelessWidget {
                       _cfgBadge('Low fuel: <${vehicleConfig!.lowFuelPercent.toStringAsFixed(0)}%'),
                     if (vehicleConfig!.enableLowBattery)
                       _cfgBadge('Low batt: <${vehicleConfig!.lowBatteryVoltage.toStringAsFixed(1)}V'),
+                    if (vehicleConfig!.enableGeofence)
+                      _cfgBadge('Geofence: Active'),
                   ]),
                 ]),
               ),

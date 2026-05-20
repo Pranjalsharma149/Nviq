@@ -1061,6 +1061,8 @@ class ApiService {
       return null;
     } catch (_) { return null; }
   }
+
+  Future<void> deleteTrip(String bId) async {}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

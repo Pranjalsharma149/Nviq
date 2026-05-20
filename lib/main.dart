@@ -1,4 +1,6 @@
 // lib/main.dart
+// 
+// UPDATED: Firebase + NotificationService Initialization
 
 import 'dart:ui';
 import 'package:flutter/material.dart';
@@ -6,28 +8,79 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 
 import 'providers/app_settings_provider.dart';
 import 'providers/fleet_provider.dart';
 import 'screens/splash_screen.dart';
 import 'screens/login_screen.dart';
-import 'screens/pin_screen.dart';        // ✨ ADD THIS
-import 'screens/recovery_screen.dart';   // ✨ ADD THIS
+import 'screens/pin_screen.dart';        
+import 'screens/recovery_screen.dart';   
 import 'screens/home_shell.dart';
 import 'services/api_service.dart';
 import 'services/socket_service.dart';
 import 'services/permissions_service.dart';
+import 'services/notification_service.dart';  // ✨ NEW
 import 'firebase_options.dart';
 
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ✨ BACKGROUND MESSAGE HANDLER (must be top-level function)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// This runs when:
+// - App is closed/minimized
+// - Firebase sends a notification
+// - User is NOT currently using the app
+//
+// It MUST be a top-level function (not in a class)
+// It MUST have @pragma('vm:entry-point') annotation
+// ═══════════════════════════════════════════════════════════════════════════
+
+@pragma('vm:entry-point')
+Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  // Initialize Firebase if not already done
+  await Firebase.initializeApp();
+  
+  debugPrint('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+  debugPrint('🔔 BACKGROUND MESSAGE HANDLER CALLED');
+  debugPrint('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+  debugPrint('Title: ${message.notification?.title}');
+  debugPrint('Body: ${message.notification?.body}');
+  debugPrint('Data: ${message.data}');
+  debugPrint('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+  
+  // Firebase automatically shows the notification
+  // But if you want to handle it specially, call:
+  if (message.notification != null) {
+    await NotificationService.handleBackgroundMessage(message);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MAIN ENTRY POINT
+// ═══════════════════════════════════════════════════════════════════════════
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // ✅ Firebase Init
+  // ✅ Initialize Firebase
+  debugPrint('🔥 Initializing Firebase...');
   await Firebase.initializeApp(
     options: DefaultFirebaseOptions.currentPlatform,
   );
+  debugPrint('✅ Firebase initialized');
+
+  // ✨ Register background message handler BEFORE initializing NotificationService
+  debugPrint('📱 Registering background message handler...');
+  FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+  debugPrint('✅ Background handler registered');
+
+  // ✨ Initialize NotificationService (handles foreground messages + permissions)
+  debugPrint('🔔 Initializing NotificationService...');
+  await NotificationService.init();
+  debugPrint('✅ NotificationService initialized');
 
   // ✅ Lock orientation
   await SystemChrome.setPreferredOrientations([
@@ -44,16 +97,23 @@ void main() async {
   ));
 
   // ✅ Initialize services
+  debugPrint('⚙️ Initializing other services...');
   ApiService().initialize();
   SocketService().initialize();
   await PermissionsService().initializePermissions();
+  debugPrint('✅ Services initialized');
 
   // ✅ Load settings before runApp so theme is ready on first frame
   final settings = AppSettingsProvider();
   await settings.load();
 
+  debugPrint('🚀 Starting app...');
   runApp(NviqApp(settings: settings));
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MAIN APP WIDGET
+// ═══════════════════════════════════════════════════════════════════════════
 
 class NviqApp extends StatelessWidget {
   final AppSettingsProvider settings;
@@ -79,8 +139,8 @@ class NviqApp extends StatelessWidget {
               routes: {
                 '/splash':    (_) => const SplashScreen(),
                 '/login':     (_) => const LoginScreen(),
-                '/pin':       (_) => const PinScreen(mode: PinMode.verify, phone: ''),  // ✨ ADD THIS
-                '/recovery':  (_) => const RecoveryScreen(),                            // ✨ ADD THIS
+                '/pin':       (_) => const PinScreen(mode: PinMode.verify, phone: ''),
+                '/recovery':  (_) => const RecoveryScreen(),
                 '/home':      (_) => const HomeShell(),
               },
               // ✅ KEY FIX: Re-expose providers below the Navigator so that
@@ -100,7 +160,7 @@ class NviqApp extends StatelessWidget {
                   ),
                 );
               },
-              // ✨ OPTIONAL: Handle unknown routes gracefully
+              // ✨ Handle unknown routes gracefully
               onUnknownRoute: (RouteSettings settings) {
                 return MaterialPageRoute(
                   builder: (context) => Scaffold(
@@ -154,6 +214,10 @@ class NviqApp extends StatelessWidget {
     );
   }
 
+  // ───────────────────────────────────────────────────────────────────────
+  // BUILD THEME
+  // ───────────────────────────────────────────────────────────────────────
+
   ThemeData _buildTheme({required bool isDark}) {
     final base = isDark ? ThemeData.dark() : ThemeData.light();
     return ThemeData(
@@ -187,4 +251,4 @@ class NviqApp extends StatelessWidget {
       useMaterial3: true,
     );
   }
-}     
+}

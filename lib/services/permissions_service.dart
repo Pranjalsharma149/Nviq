@@ -2,6 +2,7 @@
 
 import 'dart:typed_data';
 
+import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -30,12 +31,22 @@ class PermissionsService {
   }
 
   Future<void> _requestAndroidPermissions() async {
+    // Detect Android SDK version to request correct storage permissions
+    final androidInfo = await DeviceInfoPlugin().androidInfo;
+    final sdkInt = androidInfo.version.sdkInt;
+
     final permissions = <Permission>[
       Permission.location,
       Permission.locationWhenInUse,
       Permission.notification,
       Permission.camera,
-      Permission.storage,
+      // Android 13+ (API 33+): use granular media permissions
+      // Android 12 and below: use legacy storage permission
+      if (sdkInt >= 33) ...[
+        Permission.photos, // READ_MEDIA_IMAGES
+        Permission.videos, // READ_MEDIA_VIDEO
+      ] else
+        Permission.storage, // READ_EXTERNAL_STORAGE (legacy)
     ];
 
     for (final permission in permissions) {
@@ -55,6 +66,7 @@ class PermissionsService {
       Permission.location,
       Permission.notification,
       Permission.camera,
+      Permission.photos,
     ];
 
     for (final permission in permissions) {
@@ -114,6 +126,19 @@ class PermissionsService {
     return isPermissionGranted(Permission.camera);
   }
 
+  /// Returns true if the app has storage/media read access,
+  /// checking the correct permission based on Android version.
+  Future<bool> hasStoragePermission() async {
+    if (!Platform.isAndroid) {
+      return isPermissionGranted(Permission.photos);
+    }
+    final androidInfo = await DeviceInfoPlugin().androidInfo;
+    if (androidInfo.version.sdkInt >= 33) {
+      return isPermissionGranted(Permission.photos);
+    }
+    return isPermissionGranted(Permission.storage);
+  }
+
   Future<bool> requestLocationPermission() async {
     final status = await Permission.location.request();
     debugPrint('Location permission: ${status.toString()}');
@@ -132,10 +157,32 @@ class PermissionsService {
     return status.isGranted;
   }
 
-  Future<void> _initializeLocalNotifications() async {
-    const AndroidInitializationSettings androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
+  /// Requests the correct storage/media permission based on Android version.
+  Future<bool> requestStoragePermission() async {
+    if (!Platform.isAndroid) {
+      final status = await Permission.photos.request();
+      return status.isGranted;
+    }
+    final androidInfo = await DeviceInfoPlugin().androidInfo;
+    if (androidInfo.version.sdkInt >= 33) {
+      // Android 13+: request both image and video access
+      final results = await [
+        Permission.photos,
+        Permission.videos,
+      ].request();
+      return results[Permission.photos]?.isGranted ?? false;
+    } else {
+      final status = await Permission.storage.request();
+      return status.isGranted;
+    }
+  }
 
-    const DarwinInitializationSettings iosSettings = DarwinInitializationSettings(
+  Future<void> _initializeLocalNotifications() async {
+    const AndroidInitializationSettings androidSettings =
+        AndroidInitializationSettings('@mipmap/ic_launcher');
+
+    const DarwinInitializationSettings iosSettings =
+        DarwinInitializationSettings(
       requestAlertPermission: true,
       requestBadgePermission: true,
       requestSoundPermission: true,
@@ -154,14 +201,20 @@ class PermissionsService {
     );
 
     if (Platform.isAndroid) {
-      final AndroidFlutterLocalNotificationsPlugin? androidImplementation = _flutterLocalNotificationsPlugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      final AndroidFlutterLocalNotificationsPlugin? androidImplementation =
+          _flutterLocalNotificationsPlugin
+              .resolvePlatformSpecificImplementation<
+                  AndroidFlutterLocalNotificationsPlugin>();
       if (androidImplementation != null) {
         await androidImplementation.requestNotificationsPermission();
       }
     }
 
     if (Platform.isIOS) {
-      final IOSFlutterLocalNotificationsPlugin? iosImplementation = _flutterLocalNotificationsPlugin.resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>();
+      final IOSFlutterLocalNotificationsPlugin? iosImplementation =
+          _flutterLocalNotificationsPlugin
+              .resolvePlatformSpecificImplementation<
+                  IOSFlutterLocalNotificationsPlugin>();
       if (iosImplementation != null) {
         await iosImplementation.requestPermissions(
           alert: true,
@@ -179,12 +232,14 @@ class PermissionsService {
     required String alertPriority,
     String? payload,
   }) async {
-    final AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
+    final AndroidNotificationDetails androidDetails =
+        AndroidNotificationDetails(
       'alerts_channel',
       'Fleet Alerts',
       channelDescription: 'Real-time alerts for vehicle tracking',
-      importance: Importance.max,
+      importance: _importanceFromPriority(alertPriority),
       priority: Priority.high,
+      color: _colorFromPriority(alertPriority),
       sound: const RawResourceAndroidNotificationSound('alert_sound'),
       vibrationPattern: Int64List.fromList([0, 250, 250, 250]),
       enableVibration: true,
@@ -222,10 +277,15 @@ class PermissionsService {
     required String event,
   }) async {
     final isEntry = event == 'ENTERED';
-    final title = isEntry ? '🚗 $vehicleName entered $geofenceName' : '🚗 $vehicleName exited $geofenceName';
-    final body = isEntry ? 'Vehicle crossed geofence boundary.' : 'Vehicle left geofence zone.';
+    final title = isEntry
+        ? '🚗 $vehicleName entered $geofenceName'
+        : '🚗 $vehicleName exited $geofenceName';
+    final body = isEntry
+        ? 'Vehicle crossed geofence boundary.'
+        : 'Vehicle left geofence zone.';
 
-    final AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
+    final AndroidNotificationDetails androidDetails =
+        AndroidNotificationDetails(
       'geofence_channel',
       'Geofence Alerts',
       channelDescription: 'Notifications for geofence entry/exit events',
@@ -265,11 +325,16 @@ class PermissionsService {
     required String distance,
     required String duration,
   }) async {
-    final emoji = tripStatus == 'started' ? '🚀' : tripStatus == 'ended' ? '🏁' : '⏸️';
+    final emoji = tripStatus == 'started'
+        ? '🚀'
+        : tripStatus == 'ended'
+            ? '🏁'
+            : '⏸️';
     final title = '$emoji Trip $tripStatus: $vehicleName';
     final body = 'Distance: $distance | Duration: $duration';
 
-    final AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
+    final AndroidNotificationDetails androidDetails =
+        AndroidNotificationDetails(
       'trip_channel',
       'Trip Events',
       channelDescription: 'Notifications for trip start/end events',

@@ -110,6 +110,8 @@ class VehiclePersistentState {
   final int gpsSatellites;
   final double gpsAccuracy;
   final List<String> recentTripIds; // last 10 trip IDs
+  final double maxSpeedToday;        // 🆕 Max speed for today
+  final int stopCountToday;          // 🆕 Stop count for today
 
   const VehiclePersistentState({
     required this.id,
@@ -129,6 +131,8 @@ class VehiclePersistentState {
     required this.gpsSatellites,
     required this.gpsAccuracy,
     required this.recentTripIds,
+    this.maxSpeedToday = 0.0,
+    this.stopCountToday = 0,
   });
 
   Map<String, dynamic> toJson() => {
@@ -149,6 +153,8 @@ class VehiclePersistentState {
     'gpsSatellites': gpsSatellites,
     'gpsAccuracy': gpsAccuracy,
     'recentTripIds': recentTripIds,
+    'maxSpeedToday': maxSpeedToday,
+    'stopCountToday': stopCountToday,
   };
 
   factory VehiclePersistentState.fromJson(Map<String, dynamic> json) =>
@@ -172,6 +178,8 @@ class VehiclePersistentState {
         gpsSatellites: (json['gpsSatellites'] as int?) ?? 0,
         gpsAccuracy: (json['gpsAccuracy'] as num?)?.toDouble() ?? 0.0,
         recentTripIds: List<String>.from(json['recentTripIds'] as List<dynamic>? ?? []),
+        maxSpeedToday: (json['maxSpeedToday'] as num?)?.toDouble() ?? 0.0,
+        stopCountToday: (json['stopCountToday'] as int?) ?? 0,
       );
 
   static VehiclePersistentState initial(String id) => VehiclePersistentState(
@@ -188,6 +196,8 @@ class VehiclePersistentState {
     gpsSatellites: 0,
     gpsAccuracy: 0.0,
     recentTripIds: [],
+    maxSpeedToday: 0.0,
+    stopCountToday: 0,
   );
 
   VehiclePersistentState copyWith({
@@ -207,6 +217,8 @@ class VehiclePersistentState {
     int? gpsSatellites,
     double? gpsAccuracy,
     List<String>? recentTripIds,
+    double? maxSpeedToday,
+    int? stopCountToday,
   }) =>
       VehiclePersistentState(
         id: id,
@@ -226,6 +238,8 @@ class VehiclePersistentState {
         gpsSatellites: gpsSatellites ?? this.gpsSatellites,
         gpsAccuracy: gpsAccuracy ?? this.gpsAccuracy,
         recentTripIds: recentTripIds ?? this.recentTripIds,
+        maxSpeedToday: maxSpeedToday ?? this.maxSpeedToday,
+        stopCountToday: stopCountToday ?? this.stopCountToday,
       );
 }
 
@@ -273,6 +287,7 @@ class PersistentSyncService {
       debugPrint('✅ PersistentSyncService: Ready. Loaded ${_state.vehicles.length} vehicles.');
     } catch (e) {
       debugPrint('❌ PersistentSyncService init error: $e');
+      debugPrintStack();
     }
   }
 
@@ -287,9 +302,11 @@ class PersistentSyncService {
         debugPrint('📥 Loaded persisted state: ${_state.vehicles.length} vehicles');
       } else {
         _state = FleetPersistentState.empty();
+        debugPrint('📥 No persisted state found, starting fresh');
       }
     } catch (e) {
       debugPrint('⚠️ Failed to load persisted state: $e');
+      debugPrintStack();
       _state = FleetPersistentState.empty();
     }
   }
@@ -299,9 +316,11 @@ class PersistentSyncService {
       final json = _state.toJson();
       final encoded = _encodeJson(json);
       await _prefs.setString('fleet_persistent_state', encoded);
+      debugPrint('💾 Persisted state saved (${_state.vehicles.length} vehicles, ${_state.totalFixesRecorded} fixes)');
       _stateChangeStream.add(_state);
     } catch (e) {
       debugPrint('⚠️ Failed to save persistent state: $e');
+      debugPrintStack();
     }
   }
 
@@ -322,67 +341,88 @@ class PersistentSyncService {
     required String address,
     double? serverOdometerKm,
     double? todayDistance,
+    double? maxSpeed,
+    int? stopCount,
     String signalStrength = 'good',
     String source = 'gps',
   }) async {
-    // Store in database
-    await _db.recordGPSFixDirect(
-      vehicleId: vehicleId,
-      latitude: latitude,
-      longitude: longitude,
-      speed: speed,
-      heading: heading,
-      accuracy: accuracy,
-      satellites: satellites,
-      batteryVoltage: batteryVoltage,
-      ignitionOn: ignitionOn,
-      gpsTime: gpsTime,
-      deviceTime: deviceTime,
-      signalStrength: signalStrength,
-      source: source,
-      serverOdometerKm: serverOdometerKm ?? 0.0,
-    );
+    debugPrint('🔄 PersistentSyncService.recordGPSFixWithOdometer called for $vehicleId');
+    
+    try {
+      // Store in database
+      await _db.recordGPSFixDirect(
+        vehicleId: vehicleId,
+        latitude: latitude,
+        longitude: longitude,
+        speed: speed,
+        heading: heading,
+        accuracy: accuracy,
+        satellites: satellites,
+        batteryVoltage: batteryVoltage,
+        ignitionOn: ignitionOn,
+        gpsTime: gpsTime,
+        deviceTime: deviceTime,
+        signalStrength: signalStrength,
+        source: source,
+        serverOdometerKm: serverOdometerKm ?? 0.0,
+      );
 
-    // Update server odometer if provided
-    if (serverOdometerKm != null && serverOdometerKm > 0) {
-      await _db.updateServerOdometer(vehicleId, serverOdometerKm);
+      debugPrint('✅ Database insert complete for $vehicleId');
+
+      // Update server odometer if provided
+      if (serverOdometerKm != null && serverOdometerKm > 0) {
+        await _db.updateServerOdometer(vehicleId, serverOdometerKm);
+        debugPrint('📊 Server odometer updated: $vehicleId = ${serverOdometerKm.toStringAsFixed(1)} km');
+      }
+
+      // Update persistent state
+      var vehicleState = _state.vehicles[vehicleId] ?? VehiclePersistentState.initial(vehicleId);
+      
+      final newMaxSpeed = (maxSpeed != null && maxSpeed > vehicleState.maxSpeedToday)
+          ? maxSpeed
+          : vehicleState.maxSpeedToday;
+
+      vehicleState = vehicleState.copyWith(
+        lat: latitude,
+        lng: longitude,
+        speed: speed,
+        heading: heading,
+        lastGpsTime: gpsTime,
+        totalFixesThisSession: vehicleState.totalFixesThisSession + 1,
+        lastAddress: address,
+        ignitionOn: ignitionOn,
+        batteryVoltage: batteryVoltage,
+        gpsSatellites: satellites,
+        gpsAccuracy: accuracy,
+        todayDistance: todayDistance ?? vehicleState.todayDistance,
+        serverOdometerKm: serverOdometerKm ?? vehicleState.serverOdometerKm,
+        maxSpeedToday: newMaxSpeed,
+        stopCountToday: stopCount ?? vehicleState.stopCountToday,
+        lastServerOdometerUpdate: serverOdometerKm != null && serverOdometerKm > 0
+            ? DateTime.now()
+            : vehicleState.lastServerOdometerUpdate,
+      );
+
+      _state = _state.copyWithVehicle(vehicleId, vehicleState);
+      await _saveState();
+      _vehicleUpdateStream.add(vehicleState);
+
+      debugPrint('✅ State updated for $vehicleId | '
+          'Today: ${vehicleState.todayDistance.toStringAsFixed(1)}km | '
+          'Max Speed: ${vehicleState.maxSpeedToday.toStringAsFixed(0)}km/h | '
+          'Stops: ${vehicleState.stopCountToday}');
+          
+    } catch (e) {
+      debugPrint('❌ Error in recordGPSFixWithOdometer: $e');
+      debugPrintStack();
     }
-
-    // Update persistent state
-    var vehicleState = _state.vehicles[vehicleId] ?? VehiclePersistentState.initial(vehicleId);
-    vehicleState = vehicleState.copyWith(
-      lat: latitude,
-      lng: longitude,
-      speed: speed,
-      heading: heading,
-      lastGpsTime: gpsTime,
-      totalFixesThisSession: vehicleState.totalFixesThisSession + 1,
-      lastAddress: address,
-      ignitionOn: ignitionOn,
-      batteryVoltage: batteryVoltage,
-      gpsSatellites: satellites,
-      gpsAccuracy: accuracy,
-      todayDistance: todayDistance ?? vehicleState.todayDistance,
-      serverOdometerKm: serverOdometerKm ?? vehicleState.serverOdometerKm,
-      lastServerOdometerUpdate: serverOdometerKm != null && serverOdometerKm > 0
-          ? DateTime.now()
-          : vehicleState.lastServerOdometerUpdate,
-    );
-
-    _state = _state.copyWithVehicle(vehicleId, vehicleState);
-    await _saveState();
-    _vehicleUpdateStream.add(vehicleState);
-
-    debugPrint('📍 Fix recorded: $vehicleId @ ${latitude.toStringAsFixed(5)}, ${longitude.toStringAsFixed(5)}'
-        '${serverOdometerKm != null ? " | ODO: ${serverOdometerKm.toStringAsFixed(1)} km" : ""}');
   }
 
   // ── REBUILD TODAY'S ODOMETER from stored GPS fixes ───────────────────────
 
   Future<void> _rebuildTodayOdometer() async {
     try {
-      // ignore: unused_local_variable
-      final dateStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      debugPrint('🔨 Rebuilding today odometers for ${_state.vehicles.length} vehicles...');
       
       for (final vehicleId in _state.vehicles.keys) {
         // Check if we have today's odometer
@@ -402,22 +442,38 @@ class PersistentSyncService {
           totalOdometerKm: summary.totalOdometerKm,
         );
         _state = _state.copyWithVehicle(vehicleId, vehicleState);
+        
+        debugPrint('📊 Summary for $vehicleId: Today=${summary.todayDistanceKm.toStringAsFixed(1)}km, Total=${summary.totalOdometerKm.toStringAsFixed(1)}km');
       }
       
       await _saveState();
+      debugPrint('✅ All odometers rebuilt and saved');
     } catch (e) {
       debugPrint('⚠️ Error rebuilding today odometer: $e');
+      debugPrintStack();
     }
   }
 
   // ── GET VEHICLE SUMMARY for UI ─────────────────────────────────────────────
 
   Future<VehicleSummary> getVehicleSummary(String vehicleId) async {
-    return _db.getVehicleSummary(vehicleId);
+    try {
+      return await _db.getVehicleSummary(vehicleId);
+    } catch (e) {
+      debugPrint('⚠️ Error getting vehicle summary for $vehicleId: $e');
+      rethrow;
+    }
   }
 
   Future<Map<String, VehicleSummary>> getAllVehicleSummaries() async {
-    return _db.getAllVehicleSummaries();
+    try {
+      final summaries = await _db.getAllVehicleSummaries();
+      debugPrint('📋 Retrieved summaries for ${summaries.length} vehicles');
+      return summaries;
+    } catch (e) {
+      debugPrint('⚠️ Error getting all vehicle summaries: $e');
+      return {};
+    }
   }
 
   // ── BACKGROUND SYNC (on app startup) ───────────────────────────────────────
@@ -426,10 +482,6 @@ class PersistentSyncService {
   Future<void> syncOfflineData() async {
     debugPrint('🔄 Syncing offline data…');
     try {
-      // FIX: Removed call to _db._rebuildMissingDailyOdometers() — that is a
-      // private method and cannot be accessed from outside DataPersistenceService.
-      // _rebuildTodayOdometer() below handles the same recovery per-vehicle.
-
       // Reload state
       await _loadState();
       await _rebuildTodayOdometer();
@@ -437,29 +489,43 @@ class PersistentSyncService {
       debugPrint('✅ Offline sync complete');
     } catch (e) {
       debugPrint('⚠️ Offline sync error: $e');
+      debugPrintStack();
     }
   }
 
   // ── TRIP MANAGEMENT ────────────────────────────────────────────────────────
 
   Future<String> startTrip(String vehicleId, double startLat, double startLng) async {
-    final tripId = await _db.startTripSession(
-      vehicleId: vehicleId,
-      startLat: startLat,
-      startLng: startLng,
-    );
-    
-    var vehicleState = _state.vehicles[vehicleId] ?? VehiclePersistentState.initial(vehicleId);
-    final recentTrips = [tripId, ...vehicleState.recentTripIds].take(10).toList();
-    vehicleState = vehicleState.copyWith(recentTripIds: recentTrips);
-    _state = _state.copyWithVehicle(vehicleId, vehicleState);
-    await _saveState();
-    
-    return tripId;
+    try {
+      final tripId = await _db.startTripSession(
+        vehicleId: vehicleId,
+        startLat: startLat,
+        startLng: startLng,
+      );
+      
+      var vehicleState = _state.vehicles[vehicleId] ?? VehiclePersistentState.initial(vehicleId);
+      final recentTrips = [tripId, ...vehicleState.recentTripIds].take(10).toList();
+      vehicleState = vehicleState.copyWith(recentTripIds: recentTrips);
+      _state = _state.copyWithVehicle(vehicleId, vehicleState);
+      await _saveState();
+      
+      debugPrint('🚗 Trip started: $vehicleId | Trip ID: $tripId');
+      return tripId;
+    } catch (e) {
+      debugPrint('❌ Error starting trip: $e');
+      debugPrintStack();
+      rethrow;
+    }
   }
 
   Future<void> endTrip(String tripId, double endLat, double endLng) async {
-    await _db.endTripSession(tripId: tripId, endLat: endLat, endLng: endLng);
+    try {
+      await _db.endTripSession(tripId: tripId, endLat: endLat, endLng: endLng);
+      debugPrint('🏁 Trip ended: $tripId');
+    } catch (e) {
+      debugPrint('❌ Error ending trip: $e');
+      debugPrintStack();
+    }
   }
 
   // ── EXPORT & ANALYTICS ─────────────────────────────────────────────────────
@@ -468,9 +534,10 @@ class PersistentSyncService {
     DateTime? startDate,
     DateTime? endDate,
   }) async {
-    final analytics = await _db.getFleetAnalytics(date: endDate);
-    
-    return '''
+    try {
+      final analytics = await _db.getFleetAnalytics(date: endDate);
+      
+      return '''
 NVIQ FLEET DATA EXPORT
 ======================
 Generated: ${DateTime.now().toIso8601String()}
@@ -494,8 +561,12 @@ Est. Fuel: ${analytics['estimatedFuel']} L
 
 VEHICLES
 ────────
-${_state.vehicles.values.map((v) => '${v.id}: ${v.todayDistance.toStringAsFixed(1)} km | ${v.speed.toStringAsFixed(0)} km/h').join('\n')}
+${_state.vehicles.values.map((v) => '${v.id}: ${v.todayDistance.toStringAsFixed(1)} km | ${v.speed.toStringAsFixed(0)} km/h | Max: ${v.maxSpeedToday.toStringAsFixed(0)} km/h | Stops: ${v.stopCountToday}').join('\n')}
 ''';
+    } catch (e) {
+      debugPrint('❌ Error exporting fleet data: $e');
+      return 'Export failed: $e';
+    }
   }
 
   // ── UTILITY ────────────────────────────────────────────────────────────────
@@ -503,7 +574,8 @@ ${_state.vehicles.values.map((v) => '${v.id}: ${v.todayDistance.toStringAsFixed(
   Map<String, dynamic> _parseJson(String raw) {
     try {
       return _jsonDecode(raw) as Map<String, dynamic>;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('⚠️ JSON parse error: $e');
       return {};
     }
   }
@@ -538,8 +610,6 @@ ${_state.vehicles.values.map((v) => '${v.id}: ${v.todayDistance.toStringAsFixed(
     if (raw.startsWith('{')) {
       return _parseObject(raw);
     }
-    // FIX: renamed local variable from 'num' to 'parsed' to avoid
-    // shadowing the built-in 'num' type, which caused a compile error.
     final parsed = num.tryParse(raw);
     return parsed ?? raw;
   }
@@ -548,25 +618,35 @@ ${_state.vehicles.values.map((v) => '${v.id}: ${v.todayDistance.toStringAsFixed(
     // Simple list parser — for production, use dart:convert
     final content = raw.substring(1, raw.length - 1).trim();
     if (content.isEmpty) return [];
-    return []; // placeholder
+    return [];
   }
 
   static Map<String, dynamic> _parseObject(String raw) {
     // Simple object parser — for production, use dart:convert
-    return {};  // placeholder
+    return {};
   }
 
   // ── CLEANUP ────────────────────────────────────────────────────────────────
 
   Future<void> close() async {
-    await _stateChangeStream.close();
-    await _vehicleUpdateStream.close();
-    await _db.close();
+    try {
+      await _stateChangeStream.close();
+      await _vehicleUpdateStream.close();
+      await _db.close();
+      debugPrint('✅ PersistentSyncService closed');
+    } catch (e) {
+      debugPrint('⚠️ Error closing PersistentSyncService: $e');
+    }
   }
 
   void dispose() {
-    _stateChangeStream.close();
-    _vehicleUpdateStream.close();
+    try {
+      _stateChangeStream.close();
+      _vehicleUpdateStream.close();
+      debugPrint('✅ PersistentSyncService disposed');
+    } catch (e) {
+      debugPrint('⚠️ Error disposing PersistentSyncService: $e');
+    }
   }
 }
 
@@ -590,6 +670,7 @@ void callbackDispatcher() {
       return true;
     } catch (e) {
       debugPrint('❌ Background task error: $e');
+      debugPrintStack();
       return false;
     }
   });
@@ -602,31 +683,34 @@ void callbackDispatcher() {
 Future<void> setupPersistentSync() async {
   debugPrint('⚙️ Setting up persistent sync…');
   
-  // Initialize the service
-  final syncService = PersistentSyncService();
-  await syncService.initialize();
-  
-  // Schedule background tasks (Android/iOS)
-  if (Platform.isAndroid || Platform.isIOS) {
-    await Workmanager().initialize(
-      callbackDispatcher,
-      isInDebugMode: kDebugMode,
-    );
+  try {
+    // Initialize the service
+    final syncService = PersistentSyncService();
+    await syncService.initialize();
     
-    // Background sync every 15 minutes
-    // FIX: Removed 'requiresBattery: false' — this parameter does not exist
-    // in the installed version of workmanager_platform_interface (0.9.1+1).
-    await Workmanager().registerPeriodicTask(
-      'nviq_background_sync',
-      'backgroundSync',
-      frequency: const Duration(minutes: 15),
-      constraints: Constraints(
-        networkType: NetworkType.connected,
-      ),
-    );
+    // Schedule background tasks (Android/iOS)
+    if (Platform.isAndroid || Platform.isIOS) {
+      await Workmanager().initialize(
+        callbackDispatcher,
+        isInDebugMode: kDebugMode,
+      );
+      
+      // Background sync every 15 minutes
+      await Workmanager().registerPeriodicTask(
+        'nviq_background_sync',
+        'backgroundSync',
+        frequency: const Duration(minutes: 15),
+        constraints: Constraints(
+          networkType: NetworkType.connected,
+        ),
+      );
+      
+      debugPrint('✅ Background task scheduled');
+    }
     
-    debugPrint('✅ Background task scheduled');
+    debugPrint('✅ Persistent sync setup complete');
+  } catch (e) {
+    debugPrint('❌ Error setting up persistent sync: $e');
+    debugPrintStack();
   }
-  
-  debugPrint('✅ Persistent sync setup complete');
 }

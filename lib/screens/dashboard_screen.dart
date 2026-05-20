@@ -57,7 +57,7 @@ const _kRed    = Color(0xffff4f6a);
 // ASSET MAP
 // ═════════════════════════════════════════════════════════════════════════════
 const _kVehicleAssets = <String, String>{
-  'car':       'assets/images/car2.png',
+  'car':       'assets/images/car4.png',
   'truck':     'assets/images/truck.png',
   'bike':      'assets/images/motorcycle.png',
   'auto':      'assets/images/rikshaw.png',
@@ -1118,7 +1118,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 MaterialPageRoute(
                   builder: (_) => TripHistoryScreen(
                       vehicleId: vehicle.id,
-                      reportMode: false,
+                      
                       openCreateTrip: true))),
           )
               .animate()

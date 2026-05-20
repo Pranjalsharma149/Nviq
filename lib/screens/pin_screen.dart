@@ -1,6 +1,6 @@
 // lib/screens/pin_screen.dart
 //
-// NVIQ Fleet — PIN Entry Screen
+// NVIQ Fleet — PIN Entry Screen (UPDATED WITH FORGOT PIN)
 //
 // ✅ Features:
 //   1. 4-digit PIN entry with smooth animations
@@ -10,13 +10,15 @@
 //   5. Haptic feedback on all interactions
 //   6. Error handling with visual shake
 //   7. Session state management
+//   8. ✨ NEW: Forgot PIN functionality
 
-import 'dart:async';  // ✅ IMPORTANT: Required for Timer
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/pin_service.dart';
 
 enum PinMode { setup, verify }
@@ -39,6 +41,15 @@ class PinScreen extends StatefulWidget {
 
 class _PinScreenState extends State<PinScreen>
     with SingleTickerProviderStateMixin {
+
+  // ── SharedPrefs Keys (Same as LoginScreen) ─────────────────────────
+  static const _kUserRegistered       = 'user_registered';
+  static const _kPinSetup             = 'pin_setup_complete';
+  static const _kUserPhone            = 'user_phone';
+  static const _kAuthToken            = 'auth_token';
+  static const _kFirstLoginTimestamp  = 'first_login_timestamp';
+  static const _kFirebaseUid          = 'firebase_uid';
+  static const _kUserName             = 'user_name';
 
   static const _bg    = Color(0xff08080c);
   static const _card  = Color(0xff111827);
@@ -226,6 +237,141 @@ class _PinScreenState extends State<PinScreen>
     HapticFeedback.vibrate();
   }
 
+  // ══════════════════════════════════════════════════════════════════════════
+  // NEW: FORGOT PIN DIALOG & FLOW
+  // ══════════════════════════════════════════════════════════════════════════
+
+  /// Show forgot PIN confirmation dialog
+  void _showForgotPinDialog() {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (BuildContext context) {
+        return AlertDialog(
+          backgroundColor: _card,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: Row(
+            children: [
+              Icon(Icons.warning_amber_rounded, color: _amber, size: 24),
+              const SizedBox(width: 12),
+              Text(
+                'Forgot PIN?',
+                style: GoogleFonts.poppins(
+                  color: Colors.white,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          content: Text(
+            'We\'ll send you an OTP to verify your phone number. '
+            'You can then create a new PIN.\n\n'
+            'Your phone number: ${widget.phone}',
+            style: GoogleFonts.poppins(
+              color: Colors.white.withOpacity(0.7),
+              fontSize: 13,
+              height: 1.6,
+            ),
+          ),
+          actionsPadding: const EdgeInsets.all(16),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+              ),
+              child: Text(
+                'Cancel',
+                style: GoogleFonts.poppins(
+                  color: Colors.white.withOpacity(0.6),
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            FilledButton(
+              onPressed: _triggerForgotPinFlow,
+              style: FilledButton.styleFrom(
+                backgroundColor: _blue,
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              child: Text(
+                'Verify with OTP',
+                style: GoogleFonts.poppins(
+                  color: Colors.white,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// Trigger the forgot PIN flow
+  /// This clears the PIN and token, then routes back to LoginScreen
+  Future<void> _triggerForgotPinFlow() async {
+    try {
+      Navigator.pop(context); // Close dialog
+
+      HapticFeedback.lightImpact();
+
+      // ── Clear registration data for PIN/Token reset ──────────────────
+      final prefs = await SharedPreferences.getInstance();
+      
+      // CLEAR these (force new token + PIN):
+      await prefs.remove(_kAuthToken);
+      await prefs.remove(_kPinSetup);
+      
+      // KEEP these (for reference during OTP):
+      // - _kUserRegistered (still true)
+      // - _kUserPhone (pre-filled)
+      // - _kFirebaseUid (backend reference)
+      // - _kUserName (user info)
+
+      debugPrint('✅ PIN & Token cleared for recovery');
+
+      if (!mounted) return;
+
+      // ── Route back to LoginScreen ──────────────────────────────────
+      // LoginScreen will detect:
+      // - user_registered = true (still set)
+      // - pin_setup_complete = false (we cleared it)
+      // - auth_token = null (we cleared it)
+      // This makes it show PHONE INPUT and allow OTP flow
+      
+      Navigator.of(context).pushReplacementNamed('/login');
+
+      // Alternative: If you want to show a snackbar
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Redirecting to verification...',
+              style: GoogleFonts.poppins(fontSize: 13),
+            ),
+            backgroundColor: _blue.withOpacity(0.8),
+            duration: const Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+
+    } catch (e) {
+      if (!mounted) return;
+      _shake('Error starting recovery: $e');
+      debugPrint('Forgot PIN error: $e');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -332,14 +478,46 @@ class _PinScreenState extends State<PinScreen>
 
             const SizedBox(height: 20),
 
-            // Recover Account (verify mode only)
+            // ────────────────────────────────────────────────────────────
+            // ✨ NEW: Forgot PIN Button (verify mode only)
+            // ────────────────────────────────────────────────────────────
             if (widget.mode == PinMode.verify && !_isLocked)
-              TextButton(
-                onPressed: () => Navigator.pushNamed(context, '/recovery'),
-                child: Text(
-                  'Forgot PIN? Recover account',
-                  style: GoogleFonts.poppins(
-                    color: _blue.withOpacity(0.7), fontSize: 13),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 28),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton(
+                    onPressed: _showForgotPinDialog,
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      side: BorderSide(
+                        color: _blue.withOpacity(0.4),
+                        width: 1.5,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.key_rounded,
+                          color: _blue.withOpacity(0.8),
+                          size: 18,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'Forgot PIN? Recover account',
+                          style: GoogleFonts.poppins(
+                            color: _blue.withOpacity(0.8),
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
 
@@ -406,3 +584,192 @@ class _PinScreenState extends State<PinScreen>
     ),
   );
 }
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// INTEGRATION NOTES
+// ══════════════════════════════════════════════════════════════════════════════
+
+/*
+KEY ADDITIONS TO YOUR EXISTING CODE:
+═══════════════════════════════════════════════════════════════════════════════
+
+1. SharedPrefs Keys (added at top of _PinScreenState)
+   ├─ Same keys as LoginScreen for consistency
+   └─ Used in _triggerForgotPinFlow()
+
+2. _showForgotPinDialog() (NEW FUNCTION)
+   ├─ Shows confirmation dialog
+   ├─ Explains what will happen
+   ├─ Shows user's phone number
+   └─ Has Cancel & Verify buttons
+
+3. _triggerForgotPinFlow() (NEW FUNCTION)
+   ├─ Clears: _kAuthToken & _kPinSetup
+   ├─ Keeps: _kUserRegistered, _kUserPhone, etc.
+   ├─ Routes to: /login
+   └─ LoginScreen detects this state and shows OTP input
+
+4. Updated build() method
+   ├─ Added conditional widget in recovery section
+   ├─ Shows "Forgot PIN?" button in verify mode (when not locked)
+   ├─ Replaced old recovery navigation with new dialog
+
+5. All other functionality UNCHANGED
+   ├─ PIN entry logic same
+   ├─ Verification same
+   ├─ Setup mode same
+   ├─ Lockout same
+   └─ Haptic feedback same
+
+
+HOW IT WORKS:
+═══════════════════════════════════════════════════════════════════════════════
+
+User Flow (Forgot PIN):
+1. User on PIN verify screen
+2. Taps "Forgot PIN? Recover account" button
+3. Dialog appears explaining OTP verification
+4. User taps "Verify with OTP"
+5. _triggerForgotPinFlow() called:
+   ├─ Clears _kAuthToken
+   ├─ Clears _kPinSetup (but keeps registered flag)
+   ├─ Shows snackbar "Redirecting to verification..."
+   ├─ Routes to /login with pushReplacementNamed
+6. LoginScreen._checkAuthStatus() detects:
+   ├─ user_registered = true (still set!)
+   ├─ pin_setup_complete = false (cleared!)
+   ├─ auth_token = null (cleared!)
+   └─ Shows: PHONE INPUT screen (for OTP)
+7. User enters phone → OTP → PIN setup → Dashboard
+8. New PIN saved successfully
+
+
+ROUTE REQUIREMENTS:
+═══════════════════════════════════════════════════════════════════════════════
+
+Your router must have these routes:
+1. '/login' → LoginScreen()     [pushed when forgot PIN]
+2. '/home' → DashboardScreen()  [pushed on successful PIN]
+
+If using MaterialApp with named routes:
+
+MaterialApp(
+  routes: {
+    '/login': (context) => const LoginScreen(),
+    '/pin': (context) {
+      final args = ModalRoute.of(context)!.settings.arguments as Map?;
+      return PinScreen(
+        mode: args?['mode'] ?? PinMode.verify,
+        phone: args?['phone'] ?? '+91',
+      );
+    },
+    '/home': (context) => const DashboardScreen(),
+  },
+)
+
+If using GoRouter:
+
+final router = GoRouter(
+  routes: [
+    GoRoute(
+      path: '/login',
+      builder: (context, state) => const LoginScreen(),
+    ),
+    GoRoute(
+      path: '/pin',
+      builder: (context, state) {
+        final args = state.extra as Map?;
+        return PinScreen(
+          mode: args?['mode'] ?? PinMode.verify,
+          phone: args?['phone'] ?? '+91',
+        );
+      },
+    ),
+    GoRoute(
+      path: '/home',
+      builder: (context, state) => const DashboardScreen(),
+    ),
+  ],
+)
+
+
+TESTING FORGOT PIN FLOW:
+═══════════════════════════════════════════════════════════════════════════════
+
+1. Fresh install → OTP → PIN setup → Dashboard ✓
+
+2. Reopen app → PIN verify screen ✓
+
+3. Tap "Forgot PIN? Recover account" ✓
+   └─ Dialog should appear
+
+4. Tap "Verify with OTP" ✓
+   └─ Dialog closes
+   └─ Snackbar shows "Redirecting..."
+   └─ Routes to LoginScreen
+   └─ Should show PHONE INPUT (not PIN input!)
+
+5. Enter phone → Tap "Send OTP" ✓
+   └─ Should show OTP input boxes
+
+6. Enter OTP ✓
+   └─ After verification, should show PIN SETUP (not PIN VERIFY!)
+   └─ Because pin_setup_complete was cleared
+
+7. Create new PIN ✓
+   └─ Confirm new PIN
+   └─ Routed to Dashboard
+
+8. Verify new PIN works ✓
+   └─ Close app
+   └─ Reopen
+   └─ Should show PIN input (not OTP)
+   └─ Enter new PIN → Dashboard
+
+
+DEBUGGING:
+═══════════════════════════════════════════════════════════════════════════════
+
+If "Forgot PIN" button not appearing:
+  - Check: widget.mode == PinMode.verify
+  - Check: !_isLocked condition
+  - Check: build() includes the button widget
+
+If forgot PIN doesn't route correctly:
+  - Verify route '/login' exists in router
+  - Check pushReplacementNamed vs push
+  - Check LoginScreen imports correct
+
+If OTP doesn't appear after forgot PIN:
+  - Check: _kAuthToken was removed from SharedPrefs
+  - Check: _kPinSetup was removed from SharedPrefs
+  - Check: _kUserRegistered is still true
+  - Check: LoginScreen._checkAuthStatus() logic
+
+If PIN setup doesn't appear after OTP:
+  - Check: _verifyOtp() correctly detects first-time
+  - Check: isFirstTime = !prefs.getBool(_kPinSetup) line
+  - Check: Routes to PinScreen(mode: PinMode.setup)
+
+
+CUSTOMIZATION:
+═══════════════════════════════════════════════════════════════════════════════
+
+Want to change "Forgot PIN?" text?
+  └─ Find: "Forgot PIN? Recover account"
+  └─ Change text in OutlinedButton or dialog
+
+Want different icon?
+  └─ Find: Icons.key_rounded
+  └─ Change to: Icons.lock_open_rounded, Icons.help_rounded, etc.
+
+Want to skip dialog confirmation?
+  └─ Remove _showForgotPinDialog()
+  └─ Call _triggerForgotPinFlow() directly from button
+
+Want different route after forgot PIN?
+  └─ Find: Navigator.of(context).pushReplacementNamed('/login')
+  └─ Change '/login' to your route
+
+*/

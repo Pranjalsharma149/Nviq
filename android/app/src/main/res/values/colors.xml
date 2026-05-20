@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+    Place this file at:
+    android/app/src/main/res/values/colors.xml
+-->
 <resources>
+    <!-- Accent colour for FCM system-tray notifications -->
     <color name="ic_launcher_background">#0F172A</color>
+    <color name="notification_color">#3B82F6</color>
 </resources>

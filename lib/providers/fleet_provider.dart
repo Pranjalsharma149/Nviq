@@ -382,6 +382,8 @@ class FleetProvider extends ChangeNotifier {
 
   // ── Init ──────────────────────────────────────────────────────────────────
   FleetProvider() { _init(); }
+  
+  get TripStorageService => null;
 
   Future<void> _init() async {
     _loading = true;
@@ -1548,7 +1550,7 @@ class FleetProvider extends ChangeNotifier {
       _geofenceService.checkGeofences(vehicleId, lat, lng);
 
   // ── Trip history (FIX-7 from v5.2 — unchanged) ───────────────────────────
-  Future<List<Map<String, dynamic>>> fetchTripHistory(
+  Future<List<Map<String, dynamic>>?> fetchTripHistory(
       String vehicleId, DateTime date) async {
     try {
       if (kDebugMode) {
@@ -1592,7 +1594,7 @@ class FleetProvider extends ChangeNotifier {
         );
       } catch (_) { return []; }
 
-      return tripForDate.routePoints.map((p) => {
+      return tripForDate?.routePoints.map((p) => {
         'lat':       p['lat'],
         'lng':       p['lng'],
         'latitude':  p['lat'],
