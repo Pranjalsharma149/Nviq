@@ -42,11 +42,11 @@ class _LoginScreenState extends State<LoginScreen>
     with TickerProviderStateMixin {
 
   // ── Colors ────────────────────────────────────────────────────────────
-  static const _bg    = Color(0xff08080c);
-  static const _card  = Color(0xff111827);
+  static const _bg    = Color(0xff04060f);
+  static const _card  = Color(0xff121829);
   static const _blue  = Color(0xff3b82f6);
-  static const _blue2 = Color(0xff2563eb);
-  static const _glow  = Color(0xff1d4ed8);
+  static const _blue2 = Color(0xff1d4ed8);
+  static const _glow  = Color(0xff1e3a8a);
   static const _green = Color(0xff10b981);
 
   // ── SharedPrefs Keys ──────────────────────────────────────────────────
@@ -83,15 +83,9 @@ class _LoginScreenState extends State<LoginScreen>
   Timer?  _timer;
   Timer?  _referralDebounce;
 
-  late final AnimationController _pulse;
-
   @override
   void initState() {
     super.initState();
-    _pulse = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 3),
-    )..repeat(reverse: true);
 
     _preWarmServer();
     _checkAuthStatus(); // ✅ Determine whether to show OTP or PIN
@@ -99,7 +93,6 @@ class _LoginScreenState extends State<LoginScreen>
 
   @override
   void dispose() {
-    _pulse.dispose();
     _timer?.cancel();
     _referralDebounce?.cancel();
     _phoneCtrl.dispose();
@@ -644,67 +637,79 @@ class _LoginScreenState extends State<LoginScreen>
         children: [
           _background(),
           SafeArea(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 28),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  const SizedBox(height: 48),
-                  _logoSection(),
-                  const SizedBox(height: 56),
-                  _headingSection(),
-                  const SizedBox(height: 48),
-
-                  AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 400),
-                    transitionBuilder: (child, anim) => SlideTransition(
-                      position: Tween<Offset>(
-                        begin: const Offset(0.1, 0),
-                        end:   Offset.zero,
-                      ).animate(CurvedAnimation(
-                          parent: anim, curve: Curves.easeOut)),
-                      child: FadeTransition(opacity: anim, child: child),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                return SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(horizontal: 28),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight,
                     ),
-                    child: _otpSent
-                        ? _otpInputSection()
-                        : _phoneInputSection(),
+                    child: IntrinsicHeight(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          const SizedBox(height: 48),
+                          _logoSection(),
+                          const SizedBox(height: 56),
+                          _headingSection(),
+                          const SizedBox(height: 48),
+
+                          AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 400),
+                            transitionBuilder: (child, anim) => SlideTransition(
+                              position: Tween<Offset>(
+                                begin: const Offset(0.1, 0),
+                                end:   Offset.zero,
+                              ).animate(CurvedAnimation(
+                                  parent: anim, curve: Curves.easeOut)),
+                              child: FadeTransition(opacity: anim, child: child),
+                            ),
+                            child: _otpSent
+                                ? _otpInputSection()
+                                : _phoneInputSection(),
+                          ),
+
+                          if (!_otpSent) ...[
+                            const SizedBox(height: 20),
+                            _referralToggleRow(),
+                            AnimatedSize(
+                              duration: const Duration(milliseconds: 300),
+                              curve: Curves.easeOut,
+                              child: _showReferral
+                                  ? Padding(
+                                      padding: const EdgeInsets.only(top: 12),
+                                      child: _referralInputField(),
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                          ],
+
+                          if (_error != null) ...[
+                            const SizedBox(height: 20),
+                            _errorWidget(),
+                          ],
+
+                          const SizedBox(height: 28),
+                          _primaryButton(),
+
+                          if (_otpSent) ...[
+                            const SizedBox(height: 20),
+                            _resendSection(),
+                            const SizedBox(height: 16),
+                            _changeNumberButton(),
+                          ],
+
+                          const Spacer(),
+                          const SizedBox(height: 40),
+                          _shareAppButton(),
+                          const SizedBox(height: 24),
+                        ],
+                      ),
+                    ),
                   ),
-
-                  if (!_otpSent) ...[
-                    const SizedBox(height: 20),
-                    _referralToggleRow(),
-                    AnimatedSize(
-                      duration: const Duration(milliseconds: 300),
-                      curve: Curves.easeOut,
-                      child: _showReferral
-                          ? Padding(
-                              padding: const EdgeInsets.only(top: 12),
-                              child: _referralInputField(),
-                            )
-                          : const SizedBox.shrink(),
-                    ),
-                  ],
-
-                  if (_error != null) ...[
-                    const SizedBox(height: 20),
-                    _errorWidget(),
-                  ],
-
-                  const SizedBox(height: 28),
-                  _primaryButton(),
-
-                  if (_otpSent) ...[
-                    const SizedBox(height: 20),
-                    _resendSection(),
-                    const SizedBox(height: 16),
-                    _changeNumberButton(),
-                  ],
-
-                  const SizedBox(height: 40),
-                  _shareAppButton(),
-                  const SizedBox(height: 48),
-                ],
-              ),
+                );
+              }
             ),
           ),
         ],
@@ -745,39 +750,13 @@ class _LoginScreenState extends State<LoginScreen>
     ),
   );
 
-  Widget _background() => AnimatedBuilder(
-    animation: _pulse,
-    builder: (_, __) => Container(
-      decoration: BoxDecoration(
-        gradient: RadialGradient(
-          center: Alignment(
-              -0.3 + _pulse.value * 0.2, -0.9 + _pulse.value * 0.1),
-          radius: 1.1,
-          colors: [
-            _glow.withOpacity(0.15),
-            _blue.withOpacity(0.05),
-            _bg.withOpacity(0),
-          ],
-        ),
-      ),
-    ),
-  );
+  Widget _background() => Container(color: _bg);
 
   Widget _logoSection() => Column(
     children: [
-      Container(
+      SizedBox(
         width: 100, height: 100,
-        decoration: BoxDecoration(
-          color: _blue.withOpacity(0.08),
-          borderRadius: BorderRadius.circular(28),
-          border:
-              Border.all(color: _blue.withOpacity(0.15), width: 1.5),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(16.0),
-          child:
-              Image.asset('assets/images/nviq.png', fit: BoxFit.contain),
-        ),
+        child: Image.asset('assets/images/nviq.png', fit: BoxFit.contain),
       )
           .animate()
           .fadeIn(duration: 600.ms)
@@ -790,28 +769,55 @@ class _LoginScreenState extends State<LoginScreen>
     ],
   );
 
-  Widget _headingSection() => Column(
-    children: [
-      Text(
-        _otpSent ? 'Verify OTP' : 'Welcome to NVIQ',
-        style: GoogleFonts.poppins(
-          color: Colors.white, fontSize: 32,
-          fontWeight: FontWeight.w700, height: 1.2,
-        ),
-        textAlign: TextAlign.center,
-      ).animate().fadeIn(duration: 500.ms),
-      const SizedBox(height: 12),
-      Text(
-        _otpSent
-            ? 'Enter the 6-digit code sent to your phone'
-            : 'Sign in to manage your fleet',
-        style: GoogleFonts.poppins(
-          color: Colors.white.withOpacity(0.6),
-          fontSize: 14, height: 1.5, fontWeight: FontWeight.w400,
-        ),
-        textAlign: TextAlign.center,
-      ).animate().fadeIn(duration: 500.ms, delay: 100.ms),
-    ],
+  Widget _headingSection() => Align(
+    alignment: Alignment.centerLeft,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          _otpSent ? 'Verify OTP' : 'Welcome to NVIQ',
+          style: GoogleFonts.poppins(
+            color: Colors.white, fontSize: 30,
+            fontWeight: FontWeight.w700, height: 1.2,
+            letterSpacing: -0.5,
+          ),
+          textAlign: TextAlign.left,
+        ).animate().fadeIn(duration: 500.ms),
+        const SizedBox(height: 12),
+        if (_otpSent)
+          Text.rich(
+            TextSpan(
+              text: 'Code sent to ',
+              style: GoogleFonts.poppins(
+                color: Colors.white.withOpacity(0.6),
+                fontSize: 13, height: 1.4, fontWeight: FontWeight.w400,
+              ),
+              children: [
+                TextSpan(
+                  text: '+91 ${_phoneCtrl.text.trim()}',
+                  style: GoogleFonts.poppins(
+                    color: _blue,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            textAlign: TextAlign.left,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ).animate().fadeIn(duration: 500.ms, delay: 100.ms)
+        else
+          Text(
+            'Sign in to manage your fleet',
+            style: GoogleFonts.poppins(
+              color: Colors.white.withOpacity(0.6),
+              fontSize: 14, height: 1.5, fontWeight: FontWeight.w400,
+            ),
+            textAlign: TextAlign.left,
+          ).animate().fadeIn(duration: 500.ms, delay: 100.ms),
+      ],
+    ),
   );
 
   Widget _phoneInputSection() => Column(
@@ -823,12 +829,12 @@ class _LoginScreenState extends State<LoginScreen>
           color: _card,
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
-              color: Colors.white.withOpacity(0.08), width: 1),
+              color: Colors.white.withOpacity(0.06), width: 1.5),
           boxShadow: [
             BoxShadow(
-                color: Colors.black.withOpacity(0.2),
-                blurRadius: 12,
-                offset: const Offset(0, 4)),
+                color: Colors.black.withOpacity(0.25),
+                blurRadius: 16,
+                offset: const Offset(0, 6)),
           ],
         ),
         child: Row(
@@ -844,15 +850,15 @@ class _LoginScreenState extends State<LoginScreen>
                   Text('+91',
                       style: GoogleFonts.poppins(
                           color: Colors.white.withOpacity(0.7),
-                          fontSize: 16,
+                          fontSize: 18,
                           fontWeight: FontWeight.w500)),
                 ],
               ),
             ),
             Container(
-                width: 1,
+                width: 1.5,
                 height: 24,
-                color: Colors.white.withOpacity(0.1)),
+                color: Colors.white.withOpacity(0.12)),
             Expanded(
               child: TextField(
                 controller: _phoneCtrl,
@@ -866,15 +872,17 @@ class _LoginScreenState extends State<LoginScreen>
                     color: Colors.white,
                     fontSize: 18,
                     fontWeight: FontWeight.w500,
-                    letterSpacing: 1),
+                    letterSpacing: 1.2),
                 decoration: InputDecoration(
                   hintText: '9876543210',
                   hintStyle: GoogleFonts.poppins(
-                      color: Colors.white.withOpacity(0.3),
-                      fontSize: 16),
+                      color: Colors.white.withOpacity(0.25),
+                      fontSize: 18,
+                      fontWeight: FontWeight.w500,
+                      letterSpacing: 1.2),
                   border: InputBorder.none,
                   contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 14, vertical: 16),
+                      horizontal: 16, vertical: 16),
                 ),
                 onSubmitted: (_) => _sendOtp(),
               ),
@@ -890,24 +898,24 @@ class _LoginScreenState extends State<LoginScreen>
     child: Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        Icon(Icons.card_giftcard_rounded,
-            color: _blue.withOpacity(0.7), size: 16),
-        const SizedBox(width: 6),
+        const Icon(Icons.business_center_outlined,
+            color: Color(0xff3b82f6), size: 18),
+        const SizedBox(width: 8),
         Text(
           _showReferral ? 'Hide referral code' : 'Have a referral code?',
           style: GoogleFonts.poppins(
-            color: _blue.withOpacity(0.8),
-            fontSize: 13,
+            color: const Color(0xff3b82f6),
+            fontSize: 14,
             fontWeight: FontWeight.w500,
           ),
         ),
         const SizedBox(width: 4),
         Icon(
           _showReferral
-              ? Icons.expand_less_rounded
-              : Icons.expand_more_rounded,
-          color: _blue.withOpacity(0.7),
-          size: 16,
+              ? Icons.keyboard_arrow_up_rounded
+              : Icons.keyboard_arrow_down_rounded,
+          color: const Color(0xff3b82f6),
+          size: 18,
         ),
       ],
     ),
@@ -918,7 +926,7 @@ class _LoginScreenState extends State<LoginScreen>
         ? _green
         : (_referralHint.isNotEmpty && !_referralValid)
             ? Colors.redAccent
-            : Colors.white.withOpacity(0.12);
+            : Colors.white.withOpacity(0.08);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -926,13 +934,13 @@ class _LoginScreenState extends State<LoginScreen>
         Container(
           decoration: BoxDecoration(
             color: _card,
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(16),
             border: Border.all(color: borderColor, width: 1.5),
           ),
           child: Row(
             children: [
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
+                padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: _referralChecking
                     ? SizedBox(
                         width: 16, height: 16,
@@ -943,7 +951,7 @@ class _LoginScreenState extends State<LoginScreen>
                     : Icon(
                         _referralValid
                             ? Icons.check_circle_rounded
-                            : Icons.card_giftcard_rounded,
+                            : Icons.business_center_outlined,
                         color: _referralValid
                             ? _green
                             : Colors.white.withOpacity(0.4),
@@ -956,7 +964,7 @@ class _LoginScreenState extends State<LoginScreen>
                   textCapitalization: TextCapitalization.characters,
                   style: GoogleFonts.poppins(
                     color: Colors.white,
-                    fontSize: 15,
+                    fontSize: 16,
                     fontWeight: FontWeight.w500,
                     letterSpacing: 1.5,
                   ),
@@ -964,10 +972,11 @@ class _LoginScreenState extends State<LoginScreen>
                     hintText: 'NVIQ-XXXX or scan QR',
                     hintStyle: GoogleFonts.poppins(
                         color: Colors.white.withOpacity(0.25),
-                        fontSize: 14),
+                        fontSize: 14,
+                        letterSpacing: 0.5),
                     border: InputBorder.none,
                     contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 0, vertical: 14),
+                        horizontal: 0, vertical: 16),
                   ),
                   onChanged: _onReferralChanged,
                 ),
@@ -975,15 +984,15 @@ class _LoginScreenState extends State<LoginScreen>
               GestureDetector(
                 onTap: _openQrScanner,
                 child: Container(
-                  margin: const EdgeInsets.only(right: 10),
-                  padding: const EdgeInsets.all(8),
+                  margin: const EdgeInsets.only(right: 12),
+                  padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: _blue.withOpacity(0.12),
-                    borderRadius: BorderRadius.circular(8),
+                    color: _blue.withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(10),
                     border: Border.all(
-                        color: _blue.withOpacity(0.3), width: 1),
+                        color: _blue.withOpacity(0.25), width: 1),
                   ),
-                  child: Icon(Icons.qr_code_scanner_rounded,
+                  child: const Icon(Icons.qr_code_scanner_rounded,
                       color: _blue, size: 20),
                 ),
               ),
@@ -1012,6 +1021,7 @@ class _LoginScreenState extends State<LoginScreen>
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: List.generate(6, _otpBox),
       ).animate().fadeIn(duration: 400.ms),
+      const SizedBox(height: 8),
     ],
   );
 
@@ -1020,7 +1030,7 @@ class _LoginScreenState extends State<LoginScreen>
     final isFilled  = _otpBoxes[index].text.isNotEmpty;
     return AnimatedContainer(
       duration: const Duration(milliseconds: 200),
-      width: 50, height: 60,
+      width: 48, height: 58,
       decoration: BoxDecoration(
         color: _card,
         borderRadius: BorderRadius.circular(14),
@@ -1028,15 +1038,15 @@ class _LoginScreenState extends State<LoginScreen>
           color: isFocused
               ? _blue
               : isFilled
-                  ? _blue.withOpacity(0.4)
-                  : Colors.white.withOpacity(0.1),
+                  ? _blue.withOpacity(0.5)
+                  : Colors.white.withOpacity(0.08),
           width: isFocused ? 2 : 1.5,
         ),
         boxShadow: isFocused
             ? [
                 BoxShadow(
-                    color: _blue.withOpacity(0.2),
-                    blurRadius: 12,
+                    color: _blue.withOpacity(0.25),
+                    blurRadius: 16,
                     offset: const Offset(0, 4))
               ]
             : null,
@@ -1050,7 +1060,7 @@ class _LoginScreenState extends State<LoginScreen>
         inputFormatters: [FilteringTextInputFormatter.digitsOnly],
         style: GoogleFonts.poppins(
             color: Colors.white,
-            fontSize: 26,
+            fontSize: 24,
             fontWeight: FontWeight.w600),
         decoration: const InputDecoration(
             counterText: '',
@@ -1203,21 +1213,24 @@ class _LoginScreenState extends State<LoginScreen>
     ],
   );
 
-  Widget _changeNumberButton() => TextButton(
-    onPressed: _editPhoneNumber,
-    style: TextButton.styleFrom(
-      padding: const EdgeInsets.symmetric(vertical: 10),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(10),
-        side: BorderSide(
-            color: Colors.white.withOpacity(0.1), width: 1),
+  Widget _changeNumberButton() => SizedBox(
+    width: double.infinity,
+    child: TextButton(
+      onPressed: _editPhoneNumber,
+      style: TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(vertical: 14),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(
+              color: Colors.white.withOpacity(0.1), width: 1),
+        ),
       ),
+      child: Text('Change Number',
+          style: GoogleFonts.poppins(
+              color: Colors.white.withOpacity(0.6),
+              fontSize: 14,
+              fontWeight: FontWeight.w500)),
     ),
-    child: Text('Change Number',
-        style: GoogleFonts.poppins(
-            color: Colors.white.withOpacity(0.6),
-            fontSize: 13,
-            fontWeight: FontWeight.w500)),
   );
 
   Widget _shareAppButton() => Column(
@@ -1225,35 +1238,35 @@ class _LoginScreenState extends State<LoginScreen>
       Text(
         'Know someone with a fleet?',
         style: GoogleFonts.poppins(
-            color: Colors.white.withOpacity(0.35), fontSize: 12),
+            color: Colors.white.withOpacity(0.3), fontSize: 13),
       ),
-      const SizedBox(height: 10),
+      const SizedBox(height: 12),
       SizedBox(
         width: double.infinity,
-        child: DecoratedBox(
+        child: Container(
           decoration: BoxDecoration(
-            color: Colors.white.withOpacity(0.05),
-            borderRadius: BorderRadius.circular(14),
-            border:
-                Border.all(color: _blue.withOpacity(0.25), width: 1.5),
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+                color: Colors.white.withOpacity(0.08), width: 1.5),
           ),
           child: Material(
             color: Colors.transparent,
             child: InkWell(
               onTap: _shareApp,
-              borderRadius: BorderRadius.circular(14),
+              borderRadius: BorderRadius.circular(16),
               child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 14),
+                padding: const EdgeInsets.symmetric(vertical: 16),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(Icons.share_rounded,
-                        color: _blue.withOpacity(0.8), size: 18),
+                    const Icon(Icons.share_outlined,
+                        color: Color(0xff60a5fa), size: 18),
                     const SizedBox(width: 8),
                     Text(
                       'Share NVIQ App',
                       style: GoogleFonts.poppins(
-                        color: _blue.withOpacity(0.9),
+                        color: const Color(0xff60a5fa),
                         fontSize: 14,
                         fontWeight: FontWeight.w500,
                       ),
@@ -1392,7 +1405,7 @@ class _ScanOverlay extends StatelessWidget {
         SizedBox(
           width: cutSize, height: cutSize,
           child: CustomPaint(
-            painter: _CornerPainter(
+            painter: const _CornerPainter(
                 color: clr,
                 cornerSize: corner,
                 strokeWidth: stroke),

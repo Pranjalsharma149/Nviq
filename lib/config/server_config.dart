@@ -2,8 +2,9 @@
 
 class ServerConfig {
   // ───────────────── CONNECTION SETTINGS ─────────────────
-  static const String _localUrl  = 'http://192.168.1.5:5000';
+  static const String _localUrl  = 'http://192.168.29.204:5001';
   static const String _renderUrl = 'https://nviqbackend-1.onrender.com';
+
 
   static const bool _useRender = true;
 

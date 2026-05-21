@@ -25,6 +25,7 @@ import 'package:path_provider/path_provider.dart';
 import '../providers/app_settings_provider.dart';
 import '../providers/fleet_provider.dart';
 import '../services/api_service.dart';
+import '../services/auth_helper.dart';
 import '../config/app_config.dart';
 
 class ProfileScreen extends StatefulWidget {
@@ -45,11 +46,21 @@ class _ProfileScreenState extends State<ProfileScreen>
 
   // ── User role options ──────────────────────────────────────────────────────
   static const List<Map<String, dynamic>> _kRoles = [
-    {'label': 'Fleet Owner',   'icon': Icons.business_center_rounded},
-    {'label': 'Fleet Manager', 'icon': Icons.manage_accounts_rounded},
-    {'label': 'Driver',        'icon': Icons.directions_car_rounded},
-    {'label': 'Supervisor',    'icon': Icons.supervisor_account_rounded},
+    {'label': 'Fleet Owner',   'icon': Icons.business_center_rounded,   'api': 'owner'},
+    {'label': 'Fleet Manager', 'icon': Icons.manage_accounts_rounded,   'api': 'fleet_manager'},
+    {'label': 'Driver',        'icon': Icons.directions_car_rounded,    'api': 'driver'},
+    {'label': 'Supervisor',    'icon': Icons.supervisor_account_rounded,'api': 'supervisor'},
   ];
+
+  static const _roleFromApi = {
+    'owner':         'Fleet Owner',
+    'fleet_manager': 'Fleet Manager',
+    'driver':        'Driver',
+    'supervisor':    'Supervisor',
+    'admin':         'Fleet Manager',
+    'dispatcher':    'Fleet Manager',
+    'operations':    'Fleet Manager',
+  };
 
   // ── State ──────────────────────────────────────────────────────────────────
   bool    _isEditing      = false;
@@ -156,20 +167,36 @@ class _ProfileScreenState extends State<ProfileScreen>
 
   Future<void> _syncProfileWithBackend() async {
     try {
-      final profile = await ApiService().fetchUserProfile(
-          name: '', email: '', phone: '', location: '');
-      if (profile.isNotEmpty && mounted) {
-        setState(() {
-          if (profile['name']     != null) _nameCtrl.text     = profile['name'];
-          if (profile['email']    != null) _emailCtrl.text    = profile['email'];
-          if (profile['phone']    != null) _phoneCtrl.text    = profile['phone'];
-          if (profile['location'] != null) _locationCtrl.text = profile['location'];
-        });
-        await _saveProfileLocally();
-      }
+      final profile = await ApiService().fetchUserProfile();
+      if (profile.isEmpty || !mounted) return;
+
+      final name = _buildName(
+        profile['firstName'] as String?,
+        profile['lastName']  as String?,
+        profile['name']      as String?,
+      );
+
+      setState(() {
+        if (name.isNotEmpty)              _nameCtrl.text     = name;
+        if (profile['email']    != null)  _emailCtrl.text    = profile['email']    as String;
+        if (profile['phone']    != null)  _phoneCtrl.text    = profile['phone']    as String;
+        if (profile['location'] != null)  _locationCtrl.text = profile['location'] as String;
+        if (profile['role']     != null) {
+          _selectedRole = _roleFromApi[profile['role']] ?? 'Fleet Manager';
+        }
+        _profileComplete = _nameCtrl.text.isNotEmpty;
+      });
+      await _saveProfileLocally();
     } catch (e) {
       debugPrint('Backend sync failed: $e');
     }
+  }
+
+  String _buildName(String? firstName, String? lastName, String? fullName) {
+    if (firstName != null && firstName.isNotEmpty) {
+      return '$firstName ${lastName ?? ''}'.trim();
+    }
+    return fullName ?? '';
   }
 
   Future<void> _saveProfileLocally() async {
@@ -199,14 +226,12 @@ class _ProfileScreenState extends State<ProfileScreen>
 
     setState(() => _isLoading = true);
 
+    final fleet = context.read<FleetProvider>();
+
     try {
       await _saveProfileLocally();
 
-      final fleet = context.read<FleetProvider>();
-
       // ── Notify provider: re-scope vehicle storage to this user ───────────
-      // This is the KEY call — after a name is saved for the first time,
-      // vehicle storage switches from the anonymous key to nviq_vehicles_{id}.
       await fleet.updateUserProfile(
         name:     name,
         email:    email,
@@ -219,13 +244,16 @@ class _ProfileScreenState extends State<ProfileScreen>
         await fleet.loadUserVehicles(_nviqId);
       }
 
-      // Fire-and-forget backend sync
-      ApiService().fetchUserProfile(
-        name:     name,
-        email:    email,
-        phone:    _phoneCtrl.text.trim(),
-        location: _locationCtrl.text.trim(),
-      );
+      // ── Sync to backend (fire-and-forget) ────────────────────────────────
+      final phone    = _phoneCtrl.text.trim();
+      final location = _locationCtrl.text.trim();
+      () async {
+        try {
+          await ApiService().updateUserProfile(name: name, email: email, phone: phone, location: location);
+        } catch (e) {
+          debugPrint('Profile backend sync: $e');
+        }
+      }();
 
       if (!mounted) return;
 
@@ -355,16 +383,7 @@ class _ProfileScreenState extends State<ProfileScreen>
   // ══════════════════════════════════════════════════════════════════════════
 
   Future<void> _logout() async {
-    // Clear this user's locally cached vehicles before signing out so the
-    // next user (or the same user after re-login) starts with a clean slate
-    // fetched from the server.
-    if (_nviqId.isNotEmpty && mounted) {
-      await context.read<FleetProvider>().clearUserVehicles(_nviqId);
-    }
-    await ApiService.clearToken();
-    if (mounted) {
-      Navigator.pushNamedAndRemoveUntil(context, '/login', (route) => false);
-    }
+    await AuthHelper.logout(context);
   }
 
   // ══════════════════════════════════════════════════════════════════════════

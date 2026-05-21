@@ -539,19 +539,15 @@ class ApiService {
   // PROFILE
   // ═══════════════════════════════════════════════════════════════════════════
 
-  Future<Map<String, dynamic>> fetchUserProfile({
-    String name     = '',
-    String email    = '',
-    String phone    = '',
-    String location = '',
-  }) async {
+  Future<Map<String, dynamic>> fetchUserProfile() async {
     try {
       final h   = await _headers();
-      final res = await _req(() =>
-          _client.get(Uri.parse('$_base/api/health'), headers: h));
-      return res.statusCode == 200
-          ? (_json(res)['data'] as Map<String, dynamic>?) ?? {}
-          : {};
+      final res = await _req(() => _client.get(Uri.parse('$_base/api/auth/me'), headers: h));
+      if (res.statusCode == 200) {
+        final body = _json(res);
+        if (body['success'] == true) return body['data'] as Map<String, dynamic>? ?? {};
+      }
+      return {};
     } catch (_) { return {}; }
   }
 
@@ -560,7 +556,7 @@ class ApiService {
     String? email,
     String? phone,
     String? location,
-    String? plan,
+    String? avatar,
     String? fcmToken,
   }) async {
     try {
@@ -570,15 +566,91 @@ class ApiService {
       if (email    != null) p['email']    = email;
       if (phone    != null) p['phone']    = phone;
       if (location != null) p['location'] = location;
-      if (plan     != null) p['plan']     = plan;
+      if (avatar   != null) p['avatar']   = avatar;
       if (fcmToken != null) p['fcmToken'] = fcmToken;
       if (p.isEmpty) return {};
       final res = await _req(() => _client.put(
           Uri.parse('$_base/api/auth/me'),
           headers: h,
           body:    jsonEncode(p)));
-      return res.statusCode == 200 ? _json(res) : {};
-    } catch (_) { return {}; }
+      if (res.statusCode == 200) {
+        final body = _json(res);
+        return body['success'] == true ? (body['data'] as Map<String, dynamic>? ?? {}) : {};
+      }
+      final body = _json(res);
+      throw ApiException(body['message'] as String? ?? 'Profile update failed', statusCode: res.statusCode);
+    } catch (e) {
+      if (e is ApiException) rethrow;
+      debugPrint('updateUserProfile: ❌ $e');
+      return {};
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // ONBOARDING
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  Future<Map<String, dynamic>> fetchOnboardingStatus() async {
+    try {
+      final h   = await _headers();
+      final res = await _req(() => _client.get(Uri.parse('$_base/api/onboarding/status'), headers: h));
+      if (res.statusCode == 200) {
+        final body = _json(res);
+        if (body['success'] == true) return body['data'] as Map<String, dynamic>? ?? {};
+      }
+      return {};
+    } catch (e) {
+      debugPrint('fetchOnboardingStatus: ❌ $e');
+      return {};
+    }
+  }
+
+  Future<Map<String, dynamic>> saveOnboardingStep1({
+    required String firstName,
+    required String lastName,
+    required String email,
+    required String company,
+    required String role,
+  }) async {
+    final h   = await _headers();
+    final res = await _req(() => _client.put(
+      Uri.parse('$_base/api/onboarding/step1'),
+      headers: h,
+      body: jsonEncode({'firstName': firstName, 'lastName': lastName, 'email': email, 'company': company, 'role': role}),
+    ));
+    final body = _json(res);
+    if (res.statusCode == 200 && body['success'] == true) return body['data'] as Map<String, dynamic>? ?? {};
+    throw ApiException(body['message'] as String? ?? 'Failed to save profile', statusCode: res.statusCode);
+  }
+
+  Future<Map<String, dynamic>> saveOnboardingStep2({
+    required String       fleetSize,
+    required List<String> vehicleTypes,
+  }) async {
+    final h   = await _headers();
+    final res = await _req(() => _client.put(
+      Uri.parse('$_base/api/onboarding/step2'),
+      headers: h,
+      body: jsonEncode({'fleetSize': fleetSize, 'vehicleTypes': vehicleTypes}),
+    ));
+    final body = _json(res);
+    if (res.statusCode == 200 && body['success'] == true) return body['data'] as Map<String, dynamic>? ?? {};
+    throw ApiException(body['message'] as String? ?? 'Failed to save fleet info', statusCode: res.statusCode);
+  }
+
+  Future<void> completeOnboarding({String? fleetId}) async {
+    try {
+      final h    = await _headers();
+      final body = <String, dynamic>{};
+      if (fleetId != null && fleetId.isNotEmpty) body['fleetId'] = fleetId;
+      await _req(() => _client.put(
+        Uri.parse('$_base/api/onboarding/step3'),
+        headers: h,
+        body: jsonEncode(body),
+      ));
+    } catch (e) {
+      debugPrint('completeOnboarding: ❌ $e');
+    }
   }
 
   Future<bool> checkHealth() async {

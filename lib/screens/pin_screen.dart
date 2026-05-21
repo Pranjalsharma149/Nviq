@@ -1,6 +1,6 @@
 // lib/screens/pin_screen.dart
 //
-// NVIQ Fleet — PIN Entry Screen (UPDATED WITH FORGOT PIN)
+// NVIQ Fleet — PIN Entry Screen (REDESIGNED)
 //
 // ✅ Features:
 //   1. 4-digit PIN entry with smooth animations
@@ -10,7 +10,7 @@
 //   5. Haptic feedback on all interactions
 //   6. Error handling with visual shake
 //   7. Session state management
-//   8. ✨ NEW: Forgot PIN functionality
+//   8. Forgot PIN functionality
 
 import 'dart:async';
 
@@ -42,28 +42,23 @@ class PinScreen extends StatefulWidget {
 class _PinScreenState extends State<PinScreen>
     with SingleTickerProviderStateMixin {
 
-  // ── SharedPrefs Keys (Same as LoginScreen) ─────────────────────────
-  static const _kUserRegistered       = 'user_registered';
-  static const _kPinSetup             = 'pin_setup_complete';
-  static const _kUserPhone            = 'user_phone';
-  static const _kAuthToken            = 'auth_token';
-  static const _kFirstLoginTimestamp  = 'first_login_timestamp';
-  static const _kFirebaseUid          = 'firebase_uid';
-  static const _kUserName             = 'user_name';
+  // ── SharedPrefs Keys ───────────────────────────────────────────────
+  static const _kAuthToken = 'auth_token';
+  static const _kPinSetup  = 'pin_setup_complete';
 
-  static const _bg    = Color(0xff08080c);
-  static const _card  = Color(0xff111827);
+  // ── Design tokens (matches login_screen.dart) ──────────────────────
+  static const _bg    = Color(0xff04060f);
+  static const _card  = Color(0xff121829);
   static const _blue  = Color(0xff3b82f6);
-  static const _green = Color(0xff10b981);
   static const _red   = Color(0xffef4444);
   static const _amber = Color(0xfff59e0b);
 
   String  _pin        = '';
-  String  _confirmPin = ''; // Only used in setup mode
-  bool    _confirming = false; // Second entry in setup
+  String  _confirmPin = '';
+  bool    _confirming = false;
   String? _error;
   bool    _shaking    = false;
-  bool    _isLocked   = false; // Rate limit lockout
+  bool    _isLocked   = false;
   int     _lockoutSeconds = 0;
 
   late final AnimationController _shakeCtrl;
@@ -86,7 +81,6 @@ class _PinScreenState extends State<PinScreen>
     super.dispose();
   }
 
-  /// Check if PIN is currently locked due to failed attempts.
   Future<void> _checkLockoutStatus() async {
     try {
       final remaining = await PinService.getRemainingLockoutSeconds(widget.phone);
@@ -102,15 +96,10 @@ class _PinScreenState extends State<PinScreen>
     }
   }
 
-  /// Start countdown timer for lockout.
   void _startLockoutCountdown() {
     _lockoutTimer?.cancel();
     _lockoutTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!mounted) {
-        timer.cancel();
-        return;
-      }
-      
+      if (!mounted) { timer.cancel(); return; }
       setState(() {
         _lockoutSeconds--;
         if (_lockoutSeconds <= 0) {
@@ -122,28 +111,27 @@ class _PinScreenState extends State<PinScreen>
   }
 
   String get _title {
-    if (widget.mode == PinMode.verify) return 'Enter Your PIN';
+    if (widget.mode == PinMode.verify) return 'Welcome Back';
     return _confirming ? 'Confirm PIN' : 'Set Your PIN';
   }
 
   String get _subtitle {
-    if (widget.mode == PinMode.verify)
-      return 'Use your PIN to access NVIQ';
+    if (widget.mode == PinMode.verify) {
+      return 'Enter your PIN to access NVIQ';
+    }
     return _confirming
-        ? 'Enter the same PIN again'
-        : 'Choose a 4-digit PIN for quick login';
+        ? 'Enter the same PIN to confirm'
+        : 'Choose a 4-digit PIN for quick access';
   }
 
   void _onKey(String digit) {
-    if (_isLocked) return; // Prevent input during lockout
+    if (_isLocked) return;
     if (_pin.length >= widget.pinLength) return;
-    
     setState(() {
       _pin  += digit;
       _error = null;
     });
     HapticFeedback.lightImpact();
-    
     if (_pin.length == widget.pinLength) {
       _onPinComplete();
     }
@@ -160,8 +148,6 @@ class _PinScreenState extends State<PinScreen>
       await _verifyPin();
       return;
     }
-
-    // Setup mode
     if (!_confirming) {
       setState(() {
         _confirmPin = _pin;
@@ -170,8 +156,6 @@ class _PinScreenState extends State<PinScreen>
       });
       return;
     }
-
-    // Confirming
     if (_pin == _confirmPin) {
       await _setupPin();
     } else {
@@ -183,12 +167,10 @@ class _PinScreenState extends State<PinScreen>
     }
   }
 
-  /// Verify the entered PIN against stored hash.
   Future<void> _verifyPin() async {
     try {
       final ok = await PinService.verifyPin(_pin, widget.phone);
       if (!mounted) return;
-      
       if (ok) {
         HapticFeedback.heavyImpact();
         Navigator.pushReplacementNamed(context, '/home');
@@ -212,13 +194,12 @@ class _PinScreenState extends State<PinScreen>
     }
   }
 
-  /// Save the new PIN to secure storage.
   Future<void> _setupPin() async {
     try {
       await PinService.savePin(_pin, widget.phone);
       if (!mounted) return;
       HapticFeedback.heavyImpact();
-      Navigator.pushReplacementNamed(context, '/home');
+      Navigator.pushReplacementNamed(context, '/onboarding');
     } catch (e) {
       if (!mounted) return;
       _shake('Failed to save PIN. Please try again.');
@@ -226,10 +207,10 @@ class _PinScreenState extends State<PinScreen>
   }
 
   void _shake(String message) {
-    setState(() { 
-      _error = message; 
-      _pin = ''; 
-      _shaking = true; 
+    setState(() {
+      _error   = message;
+      _pin     = '';
+      _shaking = true;
     });
     _shakeCtrl.forward(from: 0).then((_) {
       if (mounted) setState(() => _shaking = false);
@@ -237,60 +218,43 @@ class _PinScreenState extends State<PinScreen>
     HapticFeedback.vibrate();
   }
 
-  // ══════════════════════════════════════════════════════════════════════════
-  // NEW: FORGOT PIN DIALOG & FLOW
-  // ══════════════════════════════════════════════════════════════════════════
-
-  /// Show forgot PIN confirmation dialog
+  // ── Forgot PIN ────────────────────────────────────────────────────
   void _showForgotPinDialog() {
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (BuildContext context) {
+      builder: (BuildContext ctx) {
         return AlertDialog(
           backgroundColor: _card,
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(20),
           ),
           title: Row(
             children: [
-              Icon(Icons.warning_amber_rounded, color: _amber, size: 24),
-              const SizedBox(width: 12),
-              Text(
-                'Forgot PIN?',
+              Icon(Icons.warning_amber_rounded, color: _amber, size: 22),
+              const SizedBox(width: 10),
+              Text('Forgot PIN?',
                 style: GoogleFonts.poppins(
-                  color: Colors.white,
-                  fontSize: 18,
-                  fontWeight: FontWeight.w600,
-                ),
+                  color: Colors.white, fontSize: 17,
+                  fontWeight: FontWeight.w600),
               ),
             ],
           ),
           content: Text(
-            'We\'ll send you an OTP to verify your phone number. '
-            'You can then create a new PIN.\n\n'
-            'Your phone number: ${widget.phone}',
+            'We\'ll send an OTP to verify your phone number. '
+            'You can then create a new PIN.\n\nPhone: ${widget.phone}',
             style: GoogleFonts.poppins(
-              color: Colors.white.withOpacity(0.7),
-              fontSize: 13,
-              height: 1.6,
-            ),
+              color: Colors.white.withOpacity(0.65),
+              fontSize: 13, height: 1.6),
           ),
-          actionsPadding: const EdgeInsets.all(16),
+          actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(context),
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-              ),
-              child: Text(
-                'Cancel',
+              onPressed: () => Navigator.pop(ctx),
+              child: Text('Cancel',
                 style: GoogleFonts.poppins(
-                  color: Colors.white.withOpacity(0.6),
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
+                  color: Colors.white.withOpacity(0.5),
+                  fontSize: 13, fontWeight: FontWeight.w500)),
             ),
             FilledButton(
               onPressed: _triggerForgotPinFlow,
@@ -298,17 +262,12 @@ class _PinScreenState extends State<PinScreen>
                 backgroundColor: _blue,
                 padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
+                  borderRadius: BorderRadius.circular(10)),
               ),
-              child: Text(
-                'Verify with OTP',
+              child: Text('Verify with OTP',
                 style: GoogleFonts.poppins(
                   color: Colors.white,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
+                  fontSize: 13, fontWeight: FontWeight.w600)),
             ),
           ],
         );
@@ -316,460 +275,250 @@ class _PinScreenState extends State<PinScreen>
     );
   }
 
-  /// Trigger the forgot PIN flow
-  /// This clears the PIN and token, then routes back to LoginScreen
   Future<void> _triggerForgotPinFlow() async {
     try {
-      Navigator.pop(context); // Close dialog
-
+      Navigator.pop(context);
       HapticFeedback.lightImpact();
-
-      // ── Clear registration data for PIN/Token reset ──────────────────
       final prefs = await SharedPreferences.getInstance();
-      
-      // CLEAR these (force new token + PIN):
       await prefs.remove(_kAuthToken);
       await prefs.remove(_kPinSetup);
-      
-      // KEEP these (for reference during OTP):
-      // - _kUserRegistered (still true)
-      // - _kUserPhone (pre-filled)
-      // - _kFirebaseUid (backend reference)
-      // - _kUserName (user info)
-
       debugPrint('✅ PIN & Token cleared for recovery');
-
       if (!mounted) return;
-
-      // ── Route back to LoginScreen ──────────────────────────────────
-      // LoginScreen will detect:
-      // - user_registered = true (still set)
-      // - pin_setup_complete = false (we cleared it)
-      // - auth_token = null (we cleared it)
-      // This makes it show PHONE INPUT and allow OTP flow
-      
       Navigator.of(context).pushReplacementNamed('/login');
-
-      // Alternative: If you want to show a snackbar
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(
-              'Redirecting to verification...',
-              style: GoogleFonts.poppins(fontSize: 13),
-            ),
+            content: Text('Redirecting to verification...',
+              style: GoogleFonts.poppins(fontSize: 13)),
             backgroundColor: _blue.withOpacity(0.8),
             duration: const Duration(seconds: 2),
             behavior: SnackBarBehavior.floating,
           ),
         );
       }
-
     } catch (e) {
       if (!mounted) return;
       _shake('Error starting recovery: $e');
-      debugPrint('Forgot PIN error: $e');
     }
   }
 
+  // ══════════════════════════════════════════════════════════════════
+  // BUILD
+  // ══════════════════════════════════════════════════════════════════
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: _bg,
       body: SafeArea(
-        child: Column(
-          children: [
-            const SizedBox(height: 60),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 28),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 56),
 
-            // Title
-            Text(_title,
-              style: GoogleFonts.poppins(
-                color: Colors.white, fontSize: 26,
-                fontWeight: FontWeight.w700),
-            ).animate().fadeIn(duration: 400.ms),
-
-            const SizedBox(height: 8),
-
-            Text(_subtitle,
-              style: GoogleFonts.poppins(
-                color: Colors.white.withOpacity(0.5), fontSize: 13),
-              textAlign: TextAlign.center,
-            ).animate().fadeIn(duration: 400.ms, delay: 100.ms),
-
-            const SizedBox(height: 56),
-
-            // PIN dots with shake animation
-            AnimatedBuilder(
-              animation: _shakeCtrl,
-              builder: (_, child) {
-                final shake = _shaking
-                    ? 8 * (0.5 - (_shakeCtrl.value - 0.5).abs()) * 2
-                    : 0.0;
-                return Transform.translate(
-                  offset: Offset(shake * 10, 0),
-                  child: child,
-                );
-              },
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: List.generate(widget.pinLength, (i) {
-                  final filled = i < _pin.length;
-                  return AnimatedContainer(
-                    duration: const Duration(milliseconds: 150),
-                    margin: const EdgeInsets.symmetric(horizontal: 10),
-                    width: 18, height: 18,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: filled
-                          ? (_error != null ? _red : _blue)
-                          : Colors.white.withOpacity(0.15),
-                      boxShadow: filled && _error == null
-                          ? [BoxShadow(
-                              color: _blue.withOpacity(0.4),
-                              blurRadius: 10)]
-                          : null,
-                    ),
-                  );
-                }),
+              // ── Logo ─────────────────────────────────────────────
+              SizedBox(
+                width: 72, height: 72,
+                child: Image.asset('assets/images/nviq.png', fit: BoxFit.contain),
+              ).animate().fadeIn(duration: 500.ms).scale(
+                begin: const Offset(0.85, 0.85),
+                end:   const Offset(1.0, 1.0),
+                duration: 600.ms, curve: Curves.easeOut,
               ),
-            ),
 
-            const SizedBox(height: 20),
+              const SizedBox(height: 32),
 
-            // Error message
-            AnimatedOpacity(
-              opacity: _error != null ? 1 : 0,
-              duration: const Duration(milliseconds: 200),
-              child: Text(
-                _error ?? '',
+              // ── Title & Subtitle ──────────────────────────────────
+              Text(_title,
                 style: GoogleFonts.poppins(
-                  color: _red, fontSize: 13),
-              ),
-            ),
+                  color: Colors.white, fontSize: 30,
+                  fontWeight: FontWeight.w700, height: 1.2,
+                  letterSpacing: -0.5,
+                ),
+              ).animate().fadeIn(duration: 400.ms),
 
-            const SizedBox(height: 20),
+              const SizedBox(height: 8),
 
-            // Lockout countdown
-            if (_isLocked)
-              AnimatedOpacity(
-                opacity: _isLocked ? 1 : 0,
-                duration: const Duration(milliseconds: 300),
-                child: Column(
-                  children: [
-                    Icon(Icons.lock_outline_rounded,
-                        color: _amber, size: 24),
-                    const SizedBox(height: 8),
-                    Text(
-                      'Locked for $_lockoutSeconds seconds',
-                      style: GoogleFonts.poppins(
-                        color: _amber,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500),
-                    ),
-                    const SizedBox(height: 20),
-                  ],
+              Text(_subtitle,
+                style: GoogleFonts.poppins(
+                  color: Colors.white.withOpacity(0.5),
+                  fontSize: 13, height: 1.5),
+              ).animate().fadeIn(duration: 400.ms, delay: 100.ms),
+
+              const SizedBox(height: 48),
+
+              // ── PIN Dots ──────────────────────────────────────────
+              Center(
+                child: AnimatedBuilder(
+                  animation: _shakeCtrl,
+                  builder: (_, child) {
+                    final shake = _shaking
+                        ? 8 * (0.5 - (_shakeCtrl.value - 0.5).abs()) * 2
+                        : 0.0;
+                    return Transform.translate(
+                      offset: Offset(shake * 10, 0),
+                      child: child,
+                    );
+                  },
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: List.generate(widget.pinLength, (i) {
+                      final filled = i < _pin.length;
+                      final hasError = _error != null;
+                      return AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        margin: const EdgeInsets.symmetric(horizontal: 10),
+                        width: 20, height: 20,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: filled
+                              ? (hasError ? _red : _blue)
+                              : Colors.white.withOpacity(0.12),
+                          boxShadow: filled && !hasError
+                              ? [BoxShadow(
+                                  color: _blue.withOpacity(0.5),
+                                  blurRadius: 14,
+                                  spreadRadius: 1)]
+                              : null,
+                        ),
+                      );
+                    }),
+                  ),
                 ),
               ),
 
-            const Spacer(),
+              // ── Error message ─────────────────────────────────────
+              const SizedBox(height: 16),
+              AnimatedOpacity(
+                opacity: _error != null ? 1 : 0,
+                duration: const Duration(milliseconds: 200),
+                child: Center(
+                  child: Text(_error ?? '',
+                    style: GoogleFonts.poppins(
+                      color: _red, fontSize: 12,
+                      fontWeight: FontWeight.w500),
+                  ),
+                ),
+              ),
 
-            // Numpad
-            _numpad(),
-
-            const SizedBox(height: 20),
-
-            // ────────────────────────────────────────────────────────────
-            // ✨ NEW: Forgot PIN Button (verify mode only)
-            // ────────────────────────────────────────────────────────────
-            if (widget.mode == PinMode.verify && !_isLocked)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 28),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton(
-                    onPressed: _showForgotPinDialog,
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      side: BorderSide(
-                        color: _blue.withOpacity(0.4),
-                        width: 1.5,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+              // ── Lockout indicator ─────────────────────────────────
+              if (_isLocked)
+                Center(
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Column(
                       children: [
-                        Icon(
-                          Icons.key_rounded,
-                          color: _blue.withOpacity(0.8),
-                          size: 18,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          'Forgot PIN? Recover account',
+                        Icon(Icons.lock_outline_rounded, color: _amber, size: 20),
+                        const SizedBox(height: 6),
+                        Text('Locked for $_lockoutSeconds seconds',
                           style: GoogleFonts.poppins(
-                            color: _blue.withOpacity(0.8),
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                          ),
+                            color: _amber, fontSize: 12,
+                            fontWeight: FontWeight.w500),
                         ),
                       ],
                     ),
                   ),
                 ),
-              ),
 
-            const SizedBox(height: 32),
-          ],
+              const Spacer(),
+
+              // ── Numpad ────────────────────────────────────────────
+              _numpad(),
+
+              const SizedBox(height: 24),
+
+              // ── Forgot PIN ────────────────────────────────────────
+              if (widget.mode == PinMode.verify && !_isLocked)
+                SizedBox(
+                  width: double.infinity,
+                  child: TextButton(
+                    onPressed: _showForgotPinDialog,
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(
+                          color: Colors.white.withOpacity(0.08), width: 1),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.key_rounded,
+                            color: Colors.white.withOpacity(0.35), size: 16),
+                        const SizedBox(width: 8),
+                        Text('Forgot PIN?',
+                          style: GoogleFonts.poppins(
+                            color: Colors.white.withOpacity(0.35),
+                            fontSize: 13, fontWeight: FontWeight.w500),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+
+              const SizedBox(height: 28),
+            ],
+          ),
         ),
       ),
     );
   }
 
+  // ── Numpad ────────────────────────────────────────────────────────
   Widget _numpad() {
     final keys = [
-      ['1','2','3'],
-      ['4','5','6'],
-      ['7','8','9'],
+      ['1', '2', '3'],
+      ['4', '5', '6'],
+      ['7', '8', '9'],
       ['', '0', 'del'],
     ];
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 48),
-      child: Column(
-        children: keys.map((row) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: row.map((key) {
-              if (key.isEmpty) return const SizedBox(width: 72);
-              if (key == 'del') {
-                return _keyButton(
-                  child: const Icon(Icons.backspace_outlined,
-                      color: Colors.white70, size: 22),
-                  onTap: _isLocked ? null : _onDelete,
-                );
-              }
+    return Column(
+      children: keys.map((row) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: row.map((key) {
+            if (key.isEmpty) return const SizedBox(width: 80);
+            if (key == 'del') {
               return _keyButton(
-                child: Text(key,
-                  style: GoogleFonts.poppins(
-                    color: Colors.white, fontSize: 24,
-                    fontWeight: FontWeight.w500),
-                ),
-                onTap: _isLocked ? null : () => _onKey(key),
+                child: Icon(Icons.backspace_outlined,
+                    color: Colors.white.withOpacity(0.7), size: 20),
+                onTap: _isLocked ? null : _onDelete,
               );
-            }).toList(),
-          ),
-        )).toList(),
-      ),
+            }
+            return _keyButton(
+              child: Text(key,
+                style: GoogleFonts.poppins(
+                  color: Colors.white, fontSize: 22,
+                  fontWeight: FontWeight.w500),
+              ),
+              onTap: _isLocked ? null : () => _onKey(key),
+            );
+          }).toList(),
+        ),
+      )).toList(),
     );
   }
 
   Widget _keyButton({
     required Widget child,
     required VoidCallback? onTap,
-  }) => GestureDetector(
-    onTap: onTap,
-    child: Container(
-      width: 72, height: 72,
-      decoration: BoxDecoration(
-        color: _card,
-        shape: BoxShape.circle,
-        border: Border.all(
-            color: Colors.white.withOpacity(0.07), width: 1),
-      ),
-      child: Center(child: child),
-    ),
-  );
-}
-
-
-// ══════════════════════════════════════════════════════════════════════════════
-// INTEGRATION NOTES
-// ══════════════════════════════════════════════════════════════════════════════
-
-/*
-KEY ADDITIONS TO YOUR EXISTING CODE:
-═══════════════════════════════════════════════════════════════════════════════
-
-1. SharedPrefs Keys (added at top of _PinScreenState)
-   ├─ Same keys as LoginScreen for consistency
-   └─ Used in _triggerForgotPinFlow()
-
-2. _showForgotPinDialog() (NEW FUNCTION)
-   ├─ Shows confirmation dialog
-   ├─ Explains what will happen
-   ├─ Shows user's phone number
-   └─ Has Cancel & Verify buttons
-
-3. _triggerForgotPinFlow() (NEW FUNCTION)
-   ├─ Clears: _kAuthToken & _kPinSetup
-   ├─ Keeps: _kUserRegistered, _kUserPhone, etc.
-   ├─ Routes to: /login
-   └─ LoginScreen detects this state and shows OTP input
-
-4. Updated build() method
-   ├─ Added conditional widget in recovery section
-   ├─ Shows "Forgot PIN?" button in verify mode (when not locked)
-   ├─ Replaced old recovery navigation with new dialog
-
-5. All other functionality UNCHANGED
-   ├─ PIN entry logic same
-   ├─ Verification same
-   ├─ Setup mode same
-   ├─ Lockout same
-   └─ Haptic feedback same
-
-
-HOW IT WORKS:
-═══════════════════════════════════════════════════════════════════════════════
-
-User Flow (Forgot PIN):
-1. User on PIN verify screen
-2. Taps "Forgot PIN? Recover account" button
-3. Dialog appears explaining OTP verification
-4. User taps "Verify with OTP"
-5. _triggerForgotPinFlow() called:
-   ├─ Clears _kAuthToken
-   ├─ Clears _kPinSetup (but keeps registered flag)
-   ├─ Shows snackbar "Redirecting to verification..."
-   ├─ Routes to /login with pushReplacementNamed
-6. LoginScreen._checkAuthStatus() detects:
-   ├─ user_registered = true (still set!)
-   ├─ pin_setup_complete = false (cleared!)
-   ├─ auth_token = null (cleared!)
-   └─ Shows: PHONE INPUT screen (for OTP)
-7. User enters phone → OTP → PIN setup → Dashboard
-8. New PIN saved successfully
-
-
-ROUTE REQUIREMENTS:
-═══════════════════════════════════════════════════════════════════════════════
-
-Your router must have these routes:
-1. '/login' → LoginScreen()     [pushed when forgot PIN]
-2. '/home' → DashboardScreen()  [pushed on successful PIN]
-
-If using MaterialApp with named routes:
-
-MaterialApp(
-  routes: {
-    '/login': (context) => const LoginScreen(),
-    '/pin': (context) {
-      final args = ModalRoute.of(context)!.settings.arguments as Map?;
-      return PinScreen(
-        mode: args?['mode'] ?? PinMode.verify,
-        phone: args?['phone'] ?? '+91',
+  }) =>
+      GestureDetector(
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          width: 80, height: 70,
+          decoration: BoxDecoration(
+            color: _card,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+                color: Colors.white.withOpacity(0.06), width: 1),
+          ),
+          child: Center(child: child),
+        ),
       );
-    },
-    '/home': (context) => const DashboardScreen(),
-  },
-)
-
-If using GoRouter:
-
-final router = GoRouter(
-  routes: [
-    GoRoute(
-      path: '/login',
-      builder: (context, state) => const LoginScreen(),
-    ),
-    GoRoute(
-      path: '/pin',
-      builder: (context, state) {
-        final args = state.extra as Map?;
-        return PinScreen(
-          mode: args?['mode'] ?? PinMode.verify,
-          phone: args?['phone'] ?? '+91',
-        );
-      },
-    ),
-    GoRoute(
-      path: '/home',
-      builder: (context, state) => const DashboardScreen(),
-    ),
-  ],
-)
-
-
-TESTING FORGOT PIN FLOW:
-═══════════════════════════════════════════════════════════════════════════════
-
-1. Fresh install → OTP → PIN setup → Dashboard ✓
-
-2. Reopen app → PIN verify screen ✓
-
-3. Tap "Forgot PIN? Recover account" ✓
-   └─ Dialog should appear
-
-4. Tap "Verify with OTP" ✓
-   └─ Dialog closes
-   └─ Snackbar shows "Redirecting..."
-   └─ Routes to LoginScreen
-   └─ Should show PHONE INPUT (not PIN input!)
-
-5. Enter phone → Tap "Send OTP" ✓
-   └─ Should show OTP input boxes
-
-6. Enter OTP ✓
-   └─ After verification, should show PIN SETUP (not PIN VERIFY!)
-   └─ Because pin_setup_complete was cleared
-
-7. Create new PIN ✓
-   └─ Confirm new PIN
-   └─ Routed to Dashboard
-
-8. Verify new PIN works ✓
-   └─ Close app
-   └─ Reopen
-   └─ Should show PIN input (not OTP)
-   └─ Enter new PIN → Dashboard
-
-
-DEBUGGING:
-═══════════════════════════════════════════════════════════════════════════════
-
-If "Forgot PIN" button not appearing:
-  - Check: widget.mode == PinMode.verify
-  - Check: !_isLocked condition
-  - Check: build() includes the button widget
-
-If forgot PIN doesn't route correctly:
-  - Verify route '/login' exists in router
-  - Check pushReplacementNamed vs push
-  - Check LoginScreen imports correct
-
-If OTP doesn't appear after forgot PIN:
-  - Check: _kAuthToken was removed from SharedPrefs
-  - Check: _kPinSetup was removed from SharedPrefs
-  - Check: _kUserRegistered is still true
-  - Check: LoginScreen._checkAuthStatus() logic
-
-If PIN setup doesn't appear after OTP:
-  - Check: _verifyOtp() correctly detects first-time
-  - Check: isFirstTime = !prefs.getBool(_kPinSetup) line
-  - Check: Routes to PinScreen(mode: PinMode.setup)
-
-
-CUSTOMIZATION:
-═══════════════════════════════════════════════════════════════════════════════
-
-Want to change "Forgot PIN?" text?
-  └─ Find: "Forgot PIN? Recover account"
-  └─ Change text in OutlinedButton or dialog
-
-Want different icon?
-  └─ Find: Icons.key_rounded
-  └─ Change to: Icons.lock_open_rounded, Icons.help_rounded, etc.
-
-Want to skip dialog confirmation?
-  └─ Remove _showForgotPinDialog()
-  └─ Call _triggerForgotPinFlow() directly from button
-
-Want different route after forgot PIN?
-  └─ Find: Navigator.of(context).pushReplacementNamed('/login')
-  └─ Change '/login' to your route
-
-*/
+}

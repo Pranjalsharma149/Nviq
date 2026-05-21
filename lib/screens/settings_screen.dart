@@ -21,6 +21,7 @@ import 'dart:io';
 
 import '../providers/app_settings_provider.dart';
 import '../services/referral_service.dart';
+import '../services/auth_helper.dart';
 import 'support_screen.dart';
 
 const String kApkDownloadUrl = 'https://nviq.app/download';
@@ -244,6 +245,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
               icon: Icons.headset_mic_rounded, color: c.accent, c: c,
               onTap: () => Navigator.push(context,
                   MaterialPageRoute(builder: (_) => const SupportScreen())),
+            ),
+
+            const SizedBox(height: 24),
+
+            _SectionHeader(
+                title: 'Account', icon: Icons.account_circle_rounded, c: c),
+            _ActionTile(
+              title: 'Logout', subtitle: 'Sign out of your account',
+              icon: Icons.logout_rounded, color: Colors.redAccent, c: c,
+              onTap: () => _showLogoutDialog(context, c),
             ),
 
             const SizedBox(height: 40),
@@ -690,6 +701,53 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
         ),
       ]),
+    );
+  }
+
+  void _showLogoutDialog(BuildContext context, AppColorScheme c) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: c.card,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20)),
+        title: Row(children: [
+          const Icon(Icons.logout_rounded,
+              color: Colors.redAccent, size: 22),
+          const SizedBox(width: 12),
+          Text('Logout?',
+              style: GoogleFonts.poppins(
+                  color: c.textPrimary,
+                  fontWeight: FontWeight.w600)),
+        ]),
+        content: Text(
+          'You will need to log in again to access your fleet.',
+          style: GoogleFonts.poppins(color: c.textSub, fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text('Stay',
+                style: GoogleFonts.poppins(color: c.textMuted)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.redAccent,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () async {
+              Navigator.pop(ctx);
+              await AuthHelper.logout(context);
+            },
+            child: Text('Logout',
+                style: GoogleFonts.poppins(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
     );
   }
 }

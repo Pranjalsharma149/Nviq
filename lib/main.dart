@@ -14,9 +14,10 @@ import 'providers/app_settings_provider.dart';
 import 'providers/fleet_provider.dart';
 import 'screens/splash_screen.dart';
 import 'screens/login_screen.dart';
-import 'screens/pin_screen.dart';        
-import 'screens/recovery_screen.dart';   
+import 'screens/pin_screen.dart';
+import 'screens/recovery_screen.dart';
 import 'screens/home_shell.dart';
+import 'screens/onboarding_screen.dart';
 import 'services/api_service.dart';
 import 'services/socket_service.dart';
 import 'services/permissions_service.dart';
@@ -137,11 +138,12 @@ class NviqApp extends StatelessWidget {
               theme: _buildTheme(isDark: s.darkMode),
               initialRoute: '/splash',
               routes: {
-                '/splash':    (_) => const SplashScreen(),
-                '/login':     (_) => const LoginScreen(),
-                '/pin':       (_) => const PinScreen(mode: PinMode.verify, phone: ''),
-                '/recovery':  (_) => const RecoveryScreen(),
-                '/home':      (_) => const HomeShell(),
+                '/splash':     (_) => const SplashScreen(),
+                '/login':      (_) => const LoginScreen(),
+                '/pin':        (_) => const PinScreen(mode: PinMode.verify, phone: ''),
+                '/recovery':   (_) => const RecoveryScreen(),
+                '/onboarding': (_) => const OnboardingScreen(),
+                '/home':       (_) => const HomeShell(),
               },
               // ✅ KEY FIX: Re-expose providers below the Navigator so that
               //    every routed screen can access AppSettingsProvider and

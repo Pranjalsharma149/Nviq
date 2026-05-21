@@ -6,6 +6,7 @@ class ApiConfig {
   // Your active ngrok URL from your terminal. 
   // Make sure it starts with 'https://' and has NO trailing slash at the end.
   static const String baseUrl  = "https://nviqbackend-1.onrender.com";
+  // static const String baseUrl  = "http://192.168.29.204:5001";
 
   // Increased to 30000ms (30 seconds) to account for tunnel overhead.
   static const int timeout = 30000;

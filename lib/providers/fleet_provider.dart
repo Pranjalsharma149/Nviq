@@ -1832,6 +1832,33 @@ class FleetProvider extends ChangeNotifier {
     return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
   }
 
+  void reset() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    _alertStatsTimer?.cancel();
+    _alertStatsTimer = null;
+    _analyticsTimer?.cancel();
+    _analyticsTimer = null;
+
+    _vehicles.clear();
+    _alerts.clear();
+    _geofences.clear();
+    _commands.clear();
+    _dailyAnalytics.clear();
+    _idleStartTimes.clear();
+    _lastSpeed.clear();
+    _insideGeofence.clear();
+
+    _geofenceService.clearLocalMemory();
+    _commandService.clearLocalMemory();
+
+    _currentNviqId = '';
+    _selectedVehicleId = null;
+    _statistics = const AlertStatistics();
+
+    notifyListeners();
+  }
+
   // ── Dispose ───────────────────────────────────────────────────────────────
   @override
   void dispose() {

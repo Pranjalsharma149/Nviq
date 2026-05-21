@@ -78,6 +78,10 @@ class CommandService {
     }
   }
 
+  void clearLocalMemory() {
+    _commands.clear();
+  }
+
   void dispose() {
     _commandExecuted.close();
   }

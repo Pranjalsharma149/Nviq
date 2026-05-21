@@ -79,6 +79,10 @@ class GeofenceService {
     }
   }
 
+  void clearLocalMemory() {
+    _geofences.clear();
+  }
+
   void dispose() {
     _geofenceTriggered.close();
   }
