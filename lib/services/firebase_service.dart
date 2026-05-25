@@ -3,11 +3,12 @@
 // NVIQ Fleet — Firebase Authentication Service
 //
 // ✅ Features:
-//   1. Real Firebase OTP verification
-//   2. Test mode for development
-//   3. Fallback email/password registration
-//   4. Backend JWT token exchange
-//   5. Error handling with user-friendly messages
+//   1. appVerificationDisabledForTesting = true in DEBUG (no browser reCAPTCHA)
+//   2. Real Firebase OTP in RELEASE builds
+//   3. Test mode for development
+//   4. Resend token support (no new reCAPTCHA on resend)
+//   5. Backend JWT token exchange
+//   6. Full error handling
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
@@ -24,26 +25,46 @@ class FirebaseService {
   FirebaseService._();
 
   final FirebaseAuth _auth = FirebaseAuth.instance;
+  int? _resendToken; // ✅ Stored to avoid new reCAPTCHA on resend
 
-  // ── Configuration ─────────────────────────────────────────────────────
-  static const int otpTimeoutSeconds = 60;
+  static const int otpTimeoutSeconds = 120;
+
+  // ══════════════════════════════════════════════════════════════════════
+  // INITIALIZE — Call once at app startup in main.dart
+  // ══════════════════════════════════════════════════════════════════════
+
+  /// ✅ THE CORE FIX:
+  /// In debug builds, disables browser reCAPTCHA entirely.
+  /// In release builds, kDebugMode = false so this does nothing
+  /// and Play Integrity handles verification silently.
+  static Future<void> initialize() async {
+    if (kDebugMode) {
+      await FirebaseAuth.instance.setSettings(
+        appVerificationDisabledForTesting: true,
+      );
+      debugPrint('🔓 Firebase: appVerificationDisabledForTesting = true (debug only)');
+      debugPrint('   → No browser popup will appear during OTP flow');
+    }
+  }
 
   // ══════════════════════════════════════════════════════════════════════
   // SEND OTP
   // ══════════════════════════════════════════════════════════════════════
-  
+
   /// Send OTP to phone number via Firebase.
-  /// 
+  ///
   /// Parameters:
-  /// - phoneNumber: Full phone number (e.g., '+919876543210')
-  /// - onCodeSent: Callback with verification ID
-  /// - onError: Callback with error message
+  /// - phoneNumber : Full phone number (e.g., '+919876543210')
+  /// - onCodeSent  : Callback with verification ID
+  /// - onError     : Callback with error message
+  /// - isResend    : Pass true on resend to reuse stored resend token
   Future<void> sendPhoneOtp({
     required String phoneNumber,
     required void Function(String verificationId) onCodeSent,
     required void Function(String error) onError,
+    bool isResend = false,
   }) async {
-    // ── Test mode (development) ────────────────────────────────────────
+    // ── Test mode (development) ──────────────────────────────────────
     if (ServerConfig.testMode) {
       debugPrint('🧪 TEST MODE: OTP sending skipped');
       await Future.delayed(const Duration(milliseconds: 600));
@@ -53,61 +74,43 @@ class FirebaseService {
 
     try {
       debugPrint('📱 Sending OTP to: $phoneNumber');
+      debugPrint(isResend ? '🔄 Resend attempt using stored token' : '🆕 Fresh OTP request');
 
       await _auth.verifyPhoneNumber(
         phoneNumber: phoneNumber,
         timeout: const Duration(seconds: otpTimeoutSeconds),
-        
-        // ── Auto-verification (Android only) ──────────────────────────
+
+        // ✅ KEY: Pass resend token on resend — avoids new reCAPTCHA trigger
+        forceResendingToken: isResend ? _resendToken : null,
+
+        // ── Auto-verification (Android SMS Retriever) ────────────────
         verificationCompleted: (PhoneAuthCredential credential) async {
-          debugPrint('✅ Auto-verified (Android)');
+          debugPrint('✅ Auto-verified via SMS Retriever (no user action needed)');
           try {
-            final userCredential = await _auth.signInWithCredential(credential);
-            if (userCredential.user != null) {
-              debugPrint('✅ Auto sign-in successful');
-            }
+            await _auth.signInWithCredential(credential);
+            debugPrint('✅ Auto sign-in successful');
           } catch (e) {
             debugPrint('❌ Auto sign-in failed: $e');
           }
         },
-        
-        // ── OTP sent successfully ──────────────────────────────────────
+
+        // ── OTP sent successfully ────────────────────────────────────
         codeSent: (String verificationId, int? resendToken) {
-          debugPrint('✅ OTP sent. Verification ID: ${verificationId.substring(0, 20)}...');
+          debugPrint('✅ OTP sent successfully');
+          debugPrint('   Verification ID: ${verificationId.substring(0, 20)}...');
+          _resendToken = resendToken; // ✅ Save for next resend
           onCodeSent(verificationId);
         },
-        
-        // ── Verification failed ────────────────────────────────────────
+
+        // ── Verification failed ──────────────────────────────────────
         verificationFailed: (FirebaseAuthException e) {
           debugPrint('❌ Verification failed: ${e.code} - ${e.message}');
-          
-          String errorMsg;
-          switch (e.code) {
-            case 'invalid-phone-number':
-              errorMsg = 'Invalid phone number. Check and try again.';
-              break;
-            case 'too-many-requests':
-              errorMsg = 'Too many requests. Try again later.';
-              break;
-            case 'operation-not-allowed':
-              errorMsg = 'Phone authentication is not enabled in Firebase.';
-              break;
-            case 'network-request-failed':
-              errorMsg = 'Network error. Check your internet connection.';
-              break;
-            case 'quota-exceeded':
-              errorMsg = 'SMS quota exceeded. Try again later.';
-              break;
-            default:
-              errorMsg = 'Error: ${e.message ?? 'Unknown error'}';
-          }
-          
-          onError(errorMsg);
+          onError(_mapError(e.code, e.message));
         },
-        
-        // ── Code auto-retrieval timeout ────────────────────────────────
+
+        // ── Auto-retrieval timeout ───────────────────────────────────
         codeAutoRetrievalTimeout: (String verificationId) {
-          debugPrint('⏱️  Auto-retrieval timeout. Use manual code entry.');
+          debugPrint('⏱️ Auto-retrieval timeout — manual entry mode active');
         },
       );
     } catch (e) {
@@ -119,16 +122,16 @@ class FirebaseService {
   // ══════════════════════════════════════════════════════════════════════
   // VERIFY OTP & LOGIN
   // ══════════════════════════════════════════════════════════════════════
-  
+
   /// Verify OTP and get user data.
-  /// 
+  ///
   /// Returns:
   /// {
-  ///   'uid': 'firebase_uid',
-  ///   'displayName': 'User Name',
-  ///   'phoneNumber': '+919876543210',
-  ///   'isNewUser': true/false,
-  ///   'token': 'jwt_token'  // Backend token
+  ///   'uid'         : 'firebase_uid',
+  ///   'displayName' : 'User Name',
+  ///   'phoneNumber' : '+919876543210',
+  ///   'isNewUser'   : true/false,
+  ///   'token'       : 'jwt_token'
   /// }
   Future<Map<String, dynamic>?> verifyOtpAndLogin({
     required String verificationId,
@@ -145,7 +148,7 @@ class FirebaseService {
 
       debugPrint('🔐 Verifying OTP for: $phoneNumber');
 
-      // ── Test mode ──────────────────────────────────────────────────
+      // ── Test mode ────────────────────────────────────────────────
       if (ServerConfig.testMode) {
         if (verificationId.startsWith('test_') && otp == ServerConfig.testOtp) {
           debugPrint('✅ Test OTP verified');
@@ -164,7 +167,7 @@ class FirebaseService {
         }
       }
 
-      // ── Real Firebase verification ────────────────────────────────
+      // ── Real Firebase verification ───────────────────────────────
       final credential = PhoneAuthProvider.credential(
         verificationId: verificationId,
         smsCode: otp,
@@ -182,16 +185,14 @@ class FirebaseService {
 
       debugPrint('✅ OTP verified. Firebase UID: ${user.uid}');
 
-      // ── Exchange Firebase credentials for JWT ──────────────────────
+      // ── Exchange Firebase credentials for JWT ────────────────────
       final userData = await _loginWithBackend(
         phone: phoneNumber,
         name: user.displayName ?? 'User',
         firebaseUid: user.uid,
       );
 
-      if (userData == null) {
-        throw Exception('Backend authentication failed');
-      }
+      if (userData == null) throw Exception('Backend authentication failed');
 
       return {
         'uid': user.uid,
@@ -201,32 +202,13 @@ class FirebaseService {
         'token': userData['token'],
         ...userData,
       };
+
     } on FirebaseAuthException catch (e) {
       debugPrint('❌ OTP verification failed: ${e.code} - ${e.message}');
-      
-      String errorMsg;
-      switch (e.code) {
-        case 'invalid-verification-code':
-          errorMsg = 'Invalid OTP. Check and try again.';
-          break;
-        case 'session-expired':
-          errorMsg = 'OTP expired. Request a new one.';
-          break;
-        case 'too-many-requests':
-          errorMsg = 'Too many failed attempts. Try again later.';
-          break;
-        case 'credential-already-in-use':
-          errorMsg = 'This phone is already registered.';
-          break;
-        case 'invalid-otp':
-        case 'invalid-phone-number':
-          errorMsg = e.message ?? 'Invalid phone or OTP';
-          break;
-        default:
-          errorMsg = e.message ?? 'Verification failed';
-      }
-      
-      throw FirebaseAuthException(code: e.code, message: errorMsg);
+      throw FirebaseAuthException(
+        code: e.code,
+        message: _mapError(e.code, e.message),
+      );
     } catch (e) {
       debugPrint('❌ verifyOtpAndLogin error: $e');
       throw Exception('Verification failed: $e');
@@ -236,8 +218,7 @@ class FirebaseService {
   // ══════════════════════════════════════════════════════════════════════
   // BACKEND LOGIN (Exchange Firebase for JWT)
   // ══════════════════════════════════════════════════════════════════════
-  
-  /// Call backend to exchange Firebase credentials for JWT token.
+
   Future<Map<String, dynamic>?> _loginWithBackend({
     required String phone,
     required String name,
@@ -247,10 +228,9 @@ class FirebaseService {
     final timeout = Duration(seconds: ServerConfig.timeoutSeconds);
     final phoneDigits = phone.replaceAll(RegExp(r'[^\d]'), '');
 
-    debugPrint('🔐 Exchanging Firebase credentials for JWT at: $baseUrl');
+    debugPrint('🔐 Exchanging Firebase credentials for JWT...');
 
     try {
-      // ── Try phone-login endpoint ──────────────────────────────────
       final response = await http.post(
         Uri.parse('$baseUrl/api/auth/phone-login'),
         headers: {
@@ -268,15 +248,11 @@ class FirebaseService {
 
       if (response.statusCode == 200 || response.statusCode == 201) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
-        
         if (data['success'] == true && data['token'] != null) {
           final token = data['token'] as String;
           await ApiService.saveToken(token);
-          
-          // Save user info locally
           final prefs = await SharedPreferences.getInstance();
           await prefs.setString('nviq_user_phone', phone);
-          
           debugPrint('✅ Backend login successful. Token saved.');
           return {
             'token': token,
@@ -286,8 +262,8 @@ class FirebaseService {
         }
       }
 
-      // ── Fallback: Register then login ──────────────────────────────
-      debugPrint('⚠️  phone-login failed. Attempting fallback registration...');
+      // ── Fallback: Register then login ────────────────────────────
+      debugPrint('⚠️ phone-login failed. Attempting fallback registration...');
       return await _registerAndLogin(
         phone: phone,
         name: name,
@@ -302,7 +278,6 @@ class FirebaseService {
     }
   }
 
-  /// Fallback registration and login.
   Future<Map<String, dynamic>?> _registerAndLogin({
     required String phone,
     required String name,
@@ -314,7 +289,6 @@ class FirebaseService {
     final baseUrl = ServerConfig.serverUrl;
 
     try {
-      // 1. Try to register
       debugPrint('📝 Attempting registration...');
       var response = await http.post(
         Uri.parse('$baseUrl/api/auth/register'),
@@ -332,35 +306,27 @@ class FirebaseService {
 
       debugPrint('📡 register response: ${response.statusCode}');
 
-      // 2. If user exists (409), login instead
       if (response.statusCode == 409 || response.statusCode == 400) {
-        debugPrint('👤 User already exists. Logging in instead...');
+        debugPrint('👤 User exists. Logging in instead...');
         response = await http.post(
           Uri.parse('$baseUrl/api/auth/login'),
           headers: {
             'Content-Type': 'application/json',
             'ngrok-skip-browser-warning': 'true',
           },
-          body: jsonEncode({
-            'email': email,
-            'password': password,
-          }),
+          body: jsonEncode({'email': email, 'password': password}),
         ).timeout(timeout);
 
         debugPrint('📡 login response: ${response.statusCode}');
       }
 
-      // 3. Parse response
       if (response.statusCode == 200 || response.statusCode == 201) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
-        
         if (data['success'] == true && data['token'] != null) {
           final token = data['token'] as String;
           await ApiService.saveToken(token);
-          
           final prefs = await SharedPreferences.getInstance();
           await prefs.setString('nviq_user_phone', phone);
-          
           debugPrint('✅ Fallback registration/login successful.');
           return {
             'token': token,
@@ -380,16 +346,13 @@ class FirebaseService {
   // ══════════════════════════════════════════════════════════════════════
   // SIGN OUT
   // ══════════════════════════════════════════════════════════════════════
-  
-  /// Sign out user from Firebase and clear local tokens.
+
   Future<void> signOut() async {
     try {
       await _auth.signOut();
       await ApiService.clearToken();
-      
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('nviq_user_phone');
-      
       debugPrint('✅ User signed out');
     } catch (e) {
       debugPrint('❌ Sign out error: $e');
@@ -400,17 +363,50 @@ class FirebaseService {
   // ══════════════════════════════════════════════════════════════════════
   // GETTERS
   // ══════════════════════════════════════════════════════════════════════
-  
+
   User? get currentUser => _auth.currentUser;
   bool get isSignedIn => _auth.currentUser != null;
 
-  /// Get Firebase ID token (for backend requests).
   Future<String?> getIdToken() async {
     try {
       return await _auth.currentUser?.getIdToken();
     } catch (e) {
       debugPrint('❌ getIdToken error: $e');
       return null;
+    }
+  }
+
+  // ══════════════════════════════════════════════════════════════════════
+  // ERROR MAPPER
+  // ══════════════════════════════════════════════════════════════════════
+
+  String _mapError(String code, String? message) {
+    switch (code) {
+      case 'invalid-phone-number':
+        return 'Invalid phone number. Check and try again.';
+      case 'too-many-requests':
+        return 'Too many requests. Try again later.';
+      case 'operation-not-allowed':
+        return 'Phone authentication not enabled. Contact support.';
+      case 'network-request-failed':
+        return 'Network error. Check your internet connection.';
+      case 'quota-exceeded':
+        return 'SMS quota exceeded. Try again later.';
+      case 'invalid-verification-code':
+        return 'Invalid OTP. Check and try again.';
+      case 'session-expired':
+        return 'OTP expired. Request a new one.';
+      case 'too-many-failed-attempts':
+        return 'Too many failed attempts. Try again later.';
+      case 'credential-already-in-use':
+        return 'This phone is already registered.';
+      case 'invalid-otp':
+        return 'OTP must be 6 digits.';
+      case 'missing-client-identifier':
+      case 'missing-app-credential':
+        return 'App configuration error. Please contact support.';
+      default:
+        return message ?? 'Verification failed. Please try again.';
     }
   }
 }

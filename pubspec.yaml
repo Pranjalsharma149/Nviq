@@ -85,6 +85,7 @@ dependencies:
   # ─────────────────────────────────────────────────────────────────────────────
   mobile_scanner: ^5.2.3                      # ← Scan referral QR codes
   qr_flutter: ^4.1.0                          # ← Generate referral QR codes
+  firebase_app_check: ^0.3.2+10
 
 dev_dependencies:
   flutter_test:

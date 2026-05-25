@@ -1,6 +1,6 @@
 // lib/screens/alerts_screen.dart
 //
-// ✅ ENHANCED — Complete Real-Time Alert System
+// ✅ ENHANCED — Complete Real-Time Alert System v4.0
 // ✅ Toast notifications appearing at top (like WhatsApp, Telegram)
 // ✅ Detailed timestamps with vehicle name, reg, and location
 // ✅ Full geofence alert support with entry/exit indicators
@@ -16,16 +16,28 @@
 // ✅ Per-vehicle config persisted via SharedPreferences
 // ✅ Alert Settings bottom sheet with sliders + toggles
 // ✅ Back button navigates to LiveTrackingScreen
+//
+// 🆕 v4.0 ADDITIONS:
+//   • 90-day persistent alert history (SQLite via AlertHistoryStore)
+//   • History viewer with date range picker
+//   • Filter alerts by specific vehicle
+//   • CSV export for compliance/audit
+//   • Test notification button
+//   • WheelsEye-style notification integration
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:csv/csv.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:nviq_app/providers/app_settings_provider.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -33,6 +45,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:nviq_app/main.dart'; // AppColors.of(context)
 import '../providers/fleet_provider.dart';
 import '../models/alert_model.dart';
+import '../services/alert_history_store.dart';
+import '../services/notification_service.dart';
 import 'live_tracking_screen.dart' hide AppColors;
 
 // ── Fixed accent colors (never change with theme) ──────────────────────────
@@ -47,33 +61,27 @@ const _kPurple = Color(0xff7c5ff5);
 // USER ALERT CONFIG — per vehicle, persisted in SharedPreferences
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Holds per-vehicle alert configuration set by the user.
 class VehicleAlertConfig {
-  // Speed thresholds
   final double overspeedKmh;
   final double extremeOverspeedKmh;
-
-  // Which alert types are enabled for this vehicle
-  final bool enableOverspeed;
-  final bool enableExtremeOverspeed;
-  final bool enableHarshBraking;
-  final bool enableHarshAcceleration;
-  final bool enableIdling;
-  final double idleMinutes; // How many minutes before idle alert fires
-  final bool enableIgnitionOnOff;
-  final bool enablePowerCut;
-  final bool enableUnauthorizedMovement;
-  final bool enableLowFuel;
+  final bool   enableOverspeed;
+  final bool   enableExtremeOverspeed;
+  final bool   enableHarshBraking;
+  final bool   enableHarshAcceleration;
+  final bool   enableIdling;
+  final double idleMinutes;
+  final bool   enableIgnitionOnOff;
+  final bool   enablePowerCut;
+  final bool   enableUnauthorizedMovement;
+  final bool   enableLowFuel;
   final double lowFuelPercent;
-  final bool enableLowBattery;
+  final bool   enableLowBattery;
   final double lowBatteryVoltage;
-  final bool enableGpsLost;
-  final bool enableGeofence;
-  final bool enableParking;
-
-  // Harsh braking/acceleration detection sensitivity
-  final double harshBrakingDelta;      // km/h drop in one sample
-  final double harshAccelDelta;        // km/h gain in one sample
+  final bool   enableGpsLost;
+  final bool   enableGeofence;
+  final bool   enableParking;
+  final double harshBrakingDelta;
+  final double harshAccelDelta;
 
   const VehicleAlertConfig({
     this.overspeedKmh           = 80.0,
@@ -98,7 +106,6 @@ class VehicleAlertConfig {
     this.harshAccelDelta        = 25.0,
   });
 
-  /// Vehicle-type aware defaults
   factory VehicleAlertConfig.defaultsFor(String vehicleType) {
     final t = vehicleType.toLowerCase();
     if (t.contains('bike') || t.contains('motorcycle') || t.contains('two')) {
@@ -133,7 +140,6 @@ class VehicleAlertConfig {
         enableIgnitionOnOff: true,
       );
     }
-    // Default: car / SUV / van
     return const VehicleAlertConfig();
   }
 
@@ -373,6 +379,7 @@ class _AlertsScreenState extends State<AlertsScreen>
   bool    _searchOpen     = false;
   bool    _showFilters    = false;
   int     _prevAlertCount = 0;
+  String? _filterVehicleId; // 🆕 v4.0: filter alerts by vehicle
 
   Timer? _toastTimer;
   Timer? _refreshTimer;
@@ -380,10 +387,7 @@ class _AlertsScreenState extends State<AlertsScreen>
   final _searchCtrl     = TextEditingController();
   final _listScrollCtrl = ScrollController();
 
-  // Real-time toast notifications
   final List<_ToastNotification> _toastQueue = [];
-
-  // Per-vehicle alert configurations
   final Map<String, VehicleAlertConfig> _vehicleConfigs = {};
   bool _configsLoaded = false;
 
@@ -414,6 +418,11 @@ class _AlertsScreenState extends State<AlertsScreen>
       fleet.refreshAlerts(showLoading: true);
       fleet.addListener(_onFleetChanged);
       _loadAllConfigs(fleet);
+
+      // Pre-fill vehicle filter if coming from a specific vehicle
+      if (widget.fromVehicleId != null && widget.fromVehicleId!.isNotEmpty) {
+        _filterVehicleId = widget.fromVehicleId;
+      }
     });
 
     _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
@@ -421,12 +430,9 @@ class _AlertsScreenState extends State<AlertsScreen>
     });
   }
 
-  /// Safely extract vehicle type string regardless of whether VehicleType
-  /// is a Dart enum (has .name) or a plain class (use .toString()).
   static String _vehicleTypeName(dynamic vehicleType) {
     if (vehicleType == null) return 'car';
     try {
-      // Works if VehicleType is a Dart enum
       return (vehicleType as dynamic).name as String? ?? vehicleType.toString();
     } catch (_) {
       return vehicleType.toString();
@@ -487,7 +493,6 @@ class _AlertsScreenState extends State<AlertsScreen>
     if (newCount > _prevAlertCount) {
       final latestAlert = fleet.alerts.isNotEmpty ? fleet.alerts.first : null;
       if (latestAlert != null) {
-        // Add to toast queue
         _addToastNotification(latestAlert);
 
         final alertColor = _severityColor(latestAlert.priority);
@@ -523,7 +528,6 @@ class _AlertsScreenState extends State<AlertsScreen>
     });
     _toastSlideCtrl.forward(from: 0);
 
-    // Auto-dismiss after 4 seconds
     _toastTimer?.cancel();
     _toastTimer = Timer(const Duration(seconds: 4), () {
       if (mounted && _toastQueue.isNotEmpty) {
@@ -587,6 +591,8 @@ class _AlertsScreenState extends State<AlertsScreen>
       builder: (_) => _VehiclePickerSheet(
         vehicles: fleet.vehicles,
         configs:  _vehicleConfigs,
+        title:    'Alert Settings',
+        subtitle: 'Select a vehicle to configure',
         onVehicleSelected: (vehicle) {
           Navigator.pop(context);
           final cfg = _configFor(vehicle.id, vehicle.type);
@@ -614,6 +620,143 @@ class _AlertsScreenState extends State<AlertsScreen>
         },
       ),
     );
+  }
+
+  // 🆕 v4.0: Open vehicle filter picker
+  void _openVehicleFilter(BuildContext context, AppColorScheme c) {
+    final fleet = context.read<FleetProvider>();
+    if (fleet.vehicles.isEmpty) {
+      _snack('No vehicles found', _kOrange, c);
+      return;
+    }
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: c.cardMid,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (_) => _VehiclePickerSheet(
+        vehicles: fleet.vehicles,
+        configs:  _vehicleConfigs,
+        title:    'Filter by Vehicle',
+        subtitle: 'Show alerts for a specific vehicle',
+        currentSelectedId: _filterVehicleId,
+        showAllOption: true,
+        onVehicleSelected: (vehicle) {
+          Navigator.pop(context);
+          setState(() {
+            _filterVehicleId = vehicle == null ? null : vehicle.id;
+          });
+        },
+      ),
+    );
+  }
+
+  // 🆕 v4.0: Navigate to 90-day history viewer
+  void _openHistoryViewer() {
+    Navigator.push(context, MaterialPageRoute(
+      builder: (_) => const _AlertHistoryScreen(),
+    ));
+  }
+
+  // 🆕 v4.0: Test notification button
+  Future<void> _sendTestNotification(BuildContext context, AppColorScheme c) async {
+    final fleet = context.read<FleetProvider>();
+    final v = fleet.vehicles.isNotEmpty ? fleet.vehicles.first : null;
+    final testAlert = AlertModel(
+      id:          'test_${DateTime.now().millisecondsSinceEpoch}',
+      vehicleId:   v?.id ?? 'test_vehicle',
+      vehicleReg:  v?.vehicleReg ?? 'TEST-001',
+      vehicleName: v?.name ?? 'Test Vehicle',
+      title:       'Test Notification',
+      message:     'This is a test alert to verify notifications work.',
+      type:        AlertType.ignitionOff,
+      priority:    AlertPriority.low,
+      timestamp:   DateTime.now(),
+      latitude:    v?.lat ?? 28.6139,
+      longitude:   v?.lng ?? 77.2090,
+      speed:       0,
+      vehicleType: _vehicleTypeName(v?.type),
+    );
+    await NotificationService.showLocalAlertNotification(
+      testAlert,
+      address: v?.liveAddress ?? 'NEW DELHI, INDIA',
+    );
+    if (mounted) _snack('Test notification sent! Check your notification tray.', _kBlue, c);
+  }
+
+  // 🆕 v4.0: Export alerts to CSV
+  Future<void> _exportAlertsToCsv(BuildContext context, AppColorScheme c) async {
+    try {
+      _snack('Preparing CSV export...', _kBlue, c);
+
+      // Load full 90-day history
+      final now = DateTime.now();
+      final alerts = await AlertHistoryStore.instance.loadByDateRange(
+        from: now.subtract(const Duration(days: 90)),
+        to:   now.add(const Duration(days: 1)),
+        limit: 10000,
+      );
+
+      if (alerts.isEmpty) {
+        if (mounted) _snack('No alerts to export', _kOrange, c);
+        return;
+      }
+
+      // Build CSV
+      final rows = <List<dynamic>>[
+        [
+          'Date',
+          'Time',
+          'Title',
+          'Vehicle Name',
+          'Vehicle Reg',
+          'Type',
+          'Priority',
+          'Message',
+          'Speed (km/h)',
+          'Latitude',
+          'Longitude',
+          'POC Name',
+          'POC Contact',
+          'Acknowledged',
+        ],
+        ...alerts.map((a) => [
+          DateFormat('yyyy-MM-dd').format(a.timestamp),
+          DateFormat('HH:mm:ss').format(a.timestamp),
+          a.title,
+          a.vehicleName,
+          a.vehicleReg,
+          a.type.name,
+          a.priority.name,
+          a.message,
+          a.speed?.toStringAsFixed(1) ?? '',
+          a.latitude?.toStringAsFixed(6) ?? '',
+          a.longitude?.toStringAsFixed(6) ?? '',
+          a.pocName ?? '',
+          a.pocContact ?? '',
+          a.isAcknowledged ? 'Yes' : 'No',
+        ]),
+      ];
+      final csv = const ListToCsvConverter().convert(rows);
+
+      // Write to file
+      final dir = await getTemporaryDirectory();
+      final filename = 'nviq_alerts_${DateFormat('yyyyMMdd_HHmmss').format(now)}.csv';
+      final file = File('${dir.path}/$filename');
+      await file.writeAsString(csv);
+
+      // Share
+      await Share.shareXFiles(
+        [XFile(file.path)],
+        subject: 'NVIQ Alert Report (90 days)',
+        text: 'Exported ${alerts.length} alerts from NVIQ Fleet Tracking',
+      );
+
+      if (mounted) _snack('Exported ${alerts.length} alerts', _kGreen, c);
+    } catch (e) {
+      if (mounted) _snack('Export failed: $e', _kRed, c);
+    }
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -655,6 +798,7 @@ class _AlertsScreenState extends State<AlertsScreen>
             Column(children: [
               if (_searchOpen) _buildSearchBar(c),
               if (_showFilters) _buildFilterBar(c),
+              if (_filterVehicleId != null) _buildActiveVehicleFilterBar(c),
               _buildSummaryRow(c),
               Expanded(
                 child: TabBarView(
@@ -662,18 +806,18 @@ class _AlertsScreenState extends State<AlertsScreen>
                   children: List.generate(
                     _tabLabels.length,
                     (i) => _AlertList(
-                      priority:      _priority(i),
-                      searchQuery:   _searchQuery,
-                      pulseCtrl:     _pulseCtrl,
-                      scrollCtrl:    i == 0 ? _listScrollCtrl : null,
-                      severityColor: _severityColor,
-                      vehicleConfigs: _vehicleConfigs,
+                      priority:        _priority(i),
+                      searchQuery:     _searchQuery,
+                      vehicleFilterId: _filterVehicleId,
+                      pulseCtrl:       _pulseCtrl,
+                      scrollCtrl:      i == 0 ? _listScrollCtrl : null,
+                      severityColor:   _severityColor,
+                      vehicleConfigs:  _vehicleConfigs,
                     ),
                   ),
                 ),
               ),
             ]),
-            // Real-time toast notifications
             _buildToastStack(c),
           ]),
         ),
@@ -681,7 +825,6 @@ class _AlertsScreenState extends State<AlertsScreen>
     );
   }
 
-  // ── Toast Stack ────────────────────────────────────────────────────────────
   Widget _buildToastStack(AppColorScheme c) {
     return Positioned(
       top: MediaQuery.of(context).padding.top + 8,
@@ -778,6 +921,33 @@ class _AlertsScreenState extends State<AlertsScreen>
       }),
       centerTitle: true,
       actions: [
+        // 🆕 v4.0: History viewer
+        IconButton(
+          icon: Icon(Icons.history_rounded, color: c.textMuted, size: 20),
+          tooltip: 'View 90-day history',
+          onPressed: _openHistoryViewer,
+        ),
+        // Filter by vehicle
+        IconButton(
+          icon: Stack(clipBehavior: Clip.none, children: [
+            Icon(Icons.directions_car_rounded,
+                color: _filterVehicleId != null ? _kBlue : c.textMuted, size: 20),
+            if (_filterVehicleId != null)
+              Positioned(
+                right: -2, top: -2,
+                child: Container(
+                  width: 8, height: 8,
+                  decoration: BoxDecoration(
+                    color: _kBlue,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: c.card, width: 1.5),
+                  ),
+                ),
+              ),
+          ]),
+          tooltip: 'Filter by vehicle',
+          onPressed: () => _openVehicleFilter(context, c),
+        ),
         // Alert configuration button
         IconButton(
           icon: Icon(Icons.tune_rounded, color: c.textMuted, size: 20),
@@ -823,7 +993,7 @@ class _AlertsScreenState extends State<AlertsScreen>
                   case 'clear_all':
                     final ok = await _confirmDialog(
                         c, 'Clear all alerts?',
-                        'This will permanently remove all alerts.');
+                        'This will permanently remove all alerts from memory and database.');
                     if (ok == true && mounted) {
                       fleet.clearAllAlerts();
                       _snack('All alerts cleared', _kOrange, c);
@@ -833,21 +1003,34 @@ class _AlertsScreenState extends State<AlertsScreen>
                     if (mounted) _snack('Alerts refreshed', _kBlue, c);
                   case 'alert_settings':
                     _openVehicleAlertSettings(context, c);
+                  case 'view_history':
+                    _openHistoryViewer();
+                  case 'export_csv':
+                    _exportAlertsToCsv(context, c);
+                  case 'test_notification':
+                    _sendTestNotification(context, c);
                   case 'back_to_tracking':
                     _navigateBack();
                 }
               },
               itemBuilder: (_) => [
-                _menuItem(c, 'refresh',         Icons.refresh_rounded,      'Refresh'),
-                _menuItem(c, 'read_all',         Icons.done_all_rounded,     'Mark all read'),
-                _menuItem(c, 'ack_all',          Icons.check_circle_rounded, 'Acknowledge all'),
-                _menuItem(c, 'alert_settings',   Icons.tune_rounded,         'Alert Settings',
+                _menuItem(c, 'refresh',          Icons.refresh_rounded,      'Refresh'),
+                _menuItem(c, 'read_all',          Icons.done_all_rounded,     'Mark all read'),
+                _menuItem(c, 'ack_all',           Icons.check_circle_rounded, 'Acknowledge all'),
+                const PopupMenuDivider(),
+                _menuItem(c, 'view_history',      Icons.history_rounded,      'Full History (90 days)',
+                    color: _kPurple),
+                _menuItem(c, 'export_csv',        Icons.download_rounded,     'Export to CSV',
+                    color: _kGreen),
+                _menuItem(c, 'test_notification', Icons.notifications_active_rounded,
+                    'Test Notification', color: _kBlue),
+                const PopupMenuDivider(),
+                _menuItem(c, 'alert_settings',    Icons.tune_rounded,         'Alert Settings',
+                    color: _kBlue),
+                _menuItem(c, 'back_to_tracking',  Icons.map_rounded,          'Back to Tracking',
                     color: _kBlue),
                 const PopupMenuDivider(),
-                _menuItem(c, 'back_to_tracking', Icons.map_rounded,          'Back to Tracking',
-                    color: _kBlue),
-                const PopupMenuDivider(),
-                _menuItem(c, 'clear_all',        Icons.delete_sweep_rounded, 'Clear all',
+                _menuItem(c, 'clear_all',         Icons.delete_sweep_rounded, 'Clear all',
                     color: _kRed),
               ],
             ),
@@ -929,6 +1112,48 @@ class _AlertsScreenState extends State<AlertsScreen>
     ).animate().fadeIn(duration: 200.ms).slideY(begin: -0.1, end: 0, duration: 200.ms);
   }
 
+  // 🆕 v4.0: Show active vehicle filter chip
+  Widget _buildActiveVehicleFilterBar(AppColorScheme c) {
+    final fleet   = context.read<FleetProvider>();
+    final vehicle = fleet.vehicles.cast<dynamic>().firstWhere(
+        (v) => v.id == _filterVehicleId,
+        orElse: () => null);
+    if (vehicle == null) return const SizedBox.shrink();
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: _kBlue.withOpacity(0.10),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _kBlue.withOpacity(0.30)),
+      ),
+      child: Row(children: [
+        const Icon(Icons.directions_car_rounded, color: _kBlue, size: 14),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            'Filtering: ${vehicle.name} (${vehicle.vehicleReg ?? "N/A"})',
+            style: GoogleFonts.rajdhani(
+                color: _kBlue, fontSize: 12, fontWeight: FontWeight.w700),
+            maxLines: 1, overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        GestureDetector(
+          onTap: () => setState(() => _filterVehicleId = null),
+          child: Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: _kBlue.withOpacity(0.15),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: const Icon(Icons.close_rounded, color: _kBlue, size: 12),
+          ),
+        ),
+      ]),
+    ).animate().fadeIn(duration: 200.ms);
+  }
+
   // ── Filter bar ─────────────────────────────────────────────────────────────
   Widget _buildFilterBar(AppColorScheme c) {
     return Consumer<FleetProvider>(builder: (_, fleet, __) {
@@ -955,12 +1180,16 @@ class _AlertsScreenState extends State<AlertsScreen>
               _filterChip(c, 'Medium',   AlertPriority.medium,   fleet),
               _filterChip(c, 'Low',      AlertPriority.low,      fleet),
             ]),
-            if (fleet.hasActiveFilters) ...[
+            if (fleet.hasActiveFilters || _filterVehicleId != null) ...[
               const SizedBox(height: 8),
               GestureDetector(
                 onTap: () {
                   fleet.clearFilters();
-                  setState(() { _searchQuery = ''; _searchCtrl.clear(); });
+                  setState(() {
+                    _searchQuery = '';
+                    _searchCtrl.clear();
+                    _filterVehicleId = null;
+                  });
                 },
                 child: Text('Clear all filters',
                     style: GoogleFonts.rajdhani(
@@ -1188,7 +1417,6 @@ class _RealTimeToastCardState extends State<_RealTimeToastCard>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                // Top accent line
                 Container(
                   height: 3,
                   decoration: BoxDecoration(
@@ -1197,13 +1425,11 @@ class _RealTimeToastCardState extends State<_RealTimeToastCard>
                     ),
                   ),
                 ),
-                // Content
                 Padding(
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Icon
                       Container(
                         padding: const EdgeInsets.all(8),
                         decoration: BoxDecoration(
@@ -1214,13 +1440,11 @@ class _RealTimeToastCardState extends State<_RealTimeToastCard>
                         child: Icon(alert.theme.icon, color: color, size: 16),
                       ),
                       const SizedBox(width: 10),
-                      // Details
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            // Title & timestamp
                             Row(
                               children: [
                                 Expanded(
@@ -1260,7 +1484,6 @@ class _RealTimeToastCardState extends State<_RealTimeToastCard>
                               ],
                             ),
                             const SizedBox(height: 3),
-                            // Vehicle + reg + location
                             Text(
                               alert.displayVehicle.isNotEmpty
                                   ? '${alert.displayVehicle} (${alert.vehicleReg})'
@@ -1274,7 +1497,6 @@ class _RealTimeToastCardState extends State<_RealTimeToastCard>
                               overflow: TextOverflow.ellipsis,
                             ),
                             const SizedBox(height: 2),
-                            // Brief message
                             Text(
                               alert.message,
                               style: GoogleFonts.rajdhani(
@@ -1288,7 +1510,6 @@ class _RealTimeToastCardState extends State<_RealTimeToastCard>
                         ),
                       ),
                       const SizedBox(width: 8),
-                      // Close button
                       GestureDetector(
                         onTap: widget.onDismiss,
                         child: Icon(
@@ -1310,20 +1531,27 @@ class _RealTimeToastCardState extends State<_RealTimeToastCard>
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// VEHICLE PICKER SHEET — choose which vehicle to configure
+// VEHICLE PICKER SHEET — choose vehicle for configure / filter / etc.
 // ─────────────────────────────────────────────────────────────────────────────
 class _VehiclePickerSheet extends StatelessWidget {
   final List<dynamic>                   vehicles;
   final Map<String, VehicleAlertConfig> configs;
+  final String                          title;
+  final String                          subtitle;
+  final String?                         currentSelectedId;
+  final bool                            showAllOption;
   final void Function(dynamic)          onVehicleSelected;
 
   const _VehiclePickerSheet({
     required this.vehicles,
     required this.configs,
+    required this.title,
+    required this.subtitle,
     required this.onVehicleSelected,
+    this.currentSelectedId,
+    this.showAllOption = false,
   });
 
-  /// Safely convert VehicleType (enum or class) to a plain String.
   static String _safeTypeName(dynamic vehicleType) {
     if (vehicleType == null) return 'car';
     try { return (vehicleType as dynamic).name as String? ?? vehicleType.toString(); }
@@ -1347,7 +1575,6 @@ class _VehiclePickerSheet extends StatelessWidget {
       initialChildSize: 0.6,
       maxChildSize: 0.92,
       builder: (_, scrollCtrl) => Column(children: [
-        // Handle
         Padding(
           padding: const EdgeInsets.only(top: 12, bottom: 8),
           child: Center(
@@ -1371,12 +1598,14 @@ class _VehiclePickerSheet extends StatelessWidget {
               child: const Icon(Icons.tune_rounded, color: _kBlue, size: 18),
             ),
             const SizedBox(width: 12),
-            Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Alert Settings', style: GoogleFonts.rajdhani(
-                  color: c.textPrimary, fontSize: 16, fontWeight: FontWeight.w700)),
-              Text('Select a vehicle to configure', style: GoogleFonts.rajdhani(
-                  color: c.textMuted, fontSize: 11)),
-            ]),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(title, style: GoogleFonts.rajdhani(
+                    color: c.textPrimary, fontSize: 16, fontWeight: FontWeight.w700)),
+                Text(subtitle, style: GoogleFonts.rajdhani(
+                    color: c.textMuted, fontSize: 11)),
+              ]),
+            ),
           ]),
         ),
         Container(height: 1, color: c.border),
@@ -1384,11 +1613,50 @@ class _VehiclePickerSheet extends StatelessWidget {
           child: ListView.builder(
             controller: scrollCtrl,
             padding: const EdgeInsets.symmetric(vertical: 8),
-            itemCount: vehicles.length,
+            itemCount: vehicles.length + (showAllOption ? 1 : 0),
             itemBuilder: (_, i) {
-              final v      = vehicles[i];
+              // 🆕 v4.0: "All vehicles" option
+              if (showAllOption && i == 0) {
+                final isSelected = currentSelectedId == null;
+                return ListTile(
+                  contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 20, vertical: 6),
+                  leading: Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: _kGreen.withOpacity(0.10),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                          color: isSelected
+                              ? _kGreen.withOpacity(0.60)
+                              : _kGreen.withOpacity(0.20)),
+                    ),
+                    child: const Icon(Icons.select_all_rounded,
+                        color: _kGreen, size: 20),
+                  ),
+                  title: Text(
+                    'All Vehicles',
+                    style: GoogleFonts.rajdhani(
+                        color: c.textPrimary, fontSize: 14,
+                        fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: Text(
+                    'Show alerts for every vehicle',
+                    style: GoogleFonts.rajdhani(
+                        color: c.textMuted, fontSize: 11),
+                  ),
+                  trailing: isSelected
+                      ? const Icon(Icons.check_circle_rounded,
+                          color: _kGreen, size: 20)
+                      : Icon(Icons.chevron_right_rounded,
+                          color: c.textMuted, size: 20),
+                  onTap: () => onVehicleSelected(null),
+                );
+              }
+              final v = vehicles[showAllOption ? i - 1 : i];
               final cfg    = configs[v.id];
               final hasCustom = cfg != null;
+              final isSelected = currentSelectedId == v.id;
               return ListTile(
                 contentPadding: const EdgeInsets.symmetric(
                     horizontal: 20, vertical: 6),
@@ -1397,7 +1665,10 @@ class _VehiclePickerSheet extends StatelessWidget {
                   decoration: BoxDecoration(
                     color: _kBlue.withOpacity(0.10),
                     borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: _kBlue.withOpacity(0.20)),
+                    border: Border.all(
+                        color: isSelected
+                            ? _kBlue.withOpacity(0.60)
+                            : _kBlue.withOpacity(0.20)),
                   ),
                   child: Icon(
                     _iconForType(_safeTypeName(v.type)),
@@ -1438,8 +1709,11 @@ class _VehiclePickerSheet extends StatelessWidget {
                       ),
                   ],
                 ),
-                trailing: Icon(Icons.chevron_right_rounded,
-                    color: c.textMuted, size: 20),
+                trailing: isSelected
+                    ? const Icon(Icons.check_circle_rounded,
+                        color: _kBlue, size: 20)
+                    : Icon(Icons.chevron_right_rounded,
+                        color: c.textMuted, size: 20),
                 onTap: () => onVehicleSelected(v),
               );
             },
@@ -1507,7 +1781,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
       initialChildSize: 0.9,
       maxChildSize: 0.97,
       builder: (_, scrollCtrl) => Column(children: [
-        // Handle + header
         Container(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
           child: Column(children: [
@@ -1559,7 +1832,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
           ]),
         ),
         Container(height: 1, color: c.border),
-        // Scrollable config sections
         Expanded(
           child: SingleChildScrollView(
             controller: scrollCtrl,
@@ -1567,8 +1839,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-
-                // ── SPEED ALERTS ────────────────────────────────────────────
                 _sectionHeader(c, Icons.speed_rounded, 'Speed Alerts', _kRed),
                 _toggleRow(c, 'Overspeed Alert', _cfg.enableOverspeed, _kOrange,
                     onChanged: (v) => setState(() =>
@@ -1604,7 +1874,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
                 ],
 
                 const SizedBox(height: 20),
-                // ── DRIVING BEHAVIOUR ────────────────────────────────────────
                 _sectionHeader(c, Icons.warning_amber_rounded,
                     'Driving Behaviour', _kAmber),
                 _toggleRow(c, 'Harsh Braking Alert',
@@ -1638,7 +1907,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
                 ],
 
                 const SizedBox(height: 20),
-                // ── ENGINE / IDLING ──────────────────────────────────────────
                 _sectionHeader(c, Icons.local_gas_station_rounded,
                     'Engine & Idling', _kAmber),
                 _toggleRow(c, 'Extended Idling Alert',
@@ -1663,7 +1931,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
                         _cfg = _cfg.copyWith(enableIgnitionOnOff: v))),
 
                 const SizedBox(height: 20),
-                // ── SECURITY ─────────────────────────────────────────────────
                 _sectionHeader(c, Icons.security_rounded, 'Security', _kRed),
                 _toggleRow(c, 'Power Cut Alert', _cfg.enablePowerCut, _kRed,
                     onChanged: (v) => setState(() =>
@@ -1679,7 +1946,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
                         _cfg = _cfg.copyWith(enableParking: v))),
 
                 const SizedBox(height: 20),
-                // ── GEOFENCE ─────────────────────────────────────────────────
                 _sectionHeader(c, Icons.location_on_rounded, 'Geofence', _kPurple),
                 _toggleRow(c, 'Geofence Entry/Exit Alerts',
                     _cfg.enableGeofence, _kPurple,
@@ -1688,7 +1954,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
                         _cfg = _cfg.copyWith(enableGeofence: v))),
 
                 const SizedBox(height: 20),
-                // ── VEHICLE HEALTH ────────────────────────────────────────────
                 _sectionHeader(c, Icons.health_and_safety_rounded,
                     'Vehicle Health', _kGreen),
                 _toggleRow(c, 'Low Fuel Alert', _cfg.enableLowFuel, _kOrange,
@@ -1726,7 +1991,6 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
                         _cfg = _cfg.copyWith(enableGpsLost: v))),
 
                 const SizedBox(height: 24),
-                // ── SAVE BUTTON ───────────────────────────────────────────────
                 SizedBox(
                   width: double.infinity,
                   child: ElevatedButton.icon(
@@ -1879,6 +2143,7 @@ class _AlertConfigSheetState extends State<_AlertConfigSheet> {
 class _AlertList extends StatelessWidget {
   final AlertPriority?                          priority;
   final String                                  searchQuery;
+  final String?                                 vehicleFilterId; // 🆕 v4.0
   final AnimationController                     pulseCtrl;
   final ScrollController?                       scrollCtrl;
   final Color Function(AlertPriority)           severityColor;
@@ -1890,6 +2155,7 @@ class _AlertList extends StatelessWidget {
     required this.pulseCtrl,
     required this.severityColor,
     required this.vehicleConfigs,
+    this.vehicleFilterId,
     this.scrollCtrl,
   });
 
@@ -1901,6 +2167,12 @@ class _AlertList extends StatelessWidget {
         return const Center(child: CircularProgressIndicator(color: _kBlue));
       }
       var alerts = fleet.alertsByPriority(priority);
+
+      // 🆕 v4.0: Filter by selected vehicle
+      if (vehicleFilterId != null) {
+        alerts = alerts.where((a) => a.vehicleId == vehicleFilterId).toList();
+      }
+
       if (searchQuery.isNotEmpty) {
         final q = searchQuery.toLowerCase();
         alerts = alerts.where((a) =>
@@ -2087,7 +2359,6 @@ class _AlertCardState extends State<_AlertCard>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // Title, timestamp, and vehicle info in a row
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -2105,7 +2376,6 @@ class _AlertCardState extends State<_AlertCard>
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              // Title row
                               Row(
                                 children: [
                                   Expanded(
@@ -2143,7 +2413,6 @@ class _AlertCardState extends State<_AlertCard>
                                 ],
                               ),
                               const SizedBox(height: 4),
-                              // Timestamp and Vehicle info
                               Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -2161,7 +2430,9 @@ class _AlertCardState extends State<_AlertCard>
                                   const SizedBox(width: 3),
                                   Flexible(
                                     child: Text(
-                                      '${widget.alert.displayVehicle.isNotEmpty ? widget.alert.displayVehicle : widget.alert.vehicleReg}',
+                                      widget.alert.displayVehicle.isNotEmpty
+                                          ? widget.alert.displayVehicle
+                                          : widget.alert.vehicleReg,
                                       style: GoogleFonts.rajdhani(
                                         color: c.textMuted,
                                         fontSize: 10,
@@ -2190,7 +2461,6 @@ class _AlertCardState extends State<_AlertCard>
                                 ],
                               ),
                               const SizedBox(height: 6),
-                              // Message
                               Text(
                                 widget.alert.message,
                                 style: GoogleFonts.rajdhani(
@@ -2202,12 +2472,10 @@ class _AlertCardState extends State<_AlertCard>
                                 overflow: TextOverflow.ellipsis,
                               ),
                               const SizedBox(height: 8),
-                              // Badges
                               Wrap(spacing: 6, runSpacing: 4, children: [
                                 _badge(_color, widget.alert.priorityLabel, _color),
                                 _badge(c.textMuted.withOpacity(0.25),
                                     widget.alert.theme.categoryLabel, c.textMuted),
-                                // Geofence direction badge
                                 if (_isGeofenceAlert)
                                   _badge(
                                     _kPurple.withOpacity(0.15),
@@ -2218,7 +2486,6 @@ class _AlertCardState extends State<_AlertCard>
                                   _badge(c.border.withOpacity(0.5),
                                       '${widget.alert.speed!.toStringAsFixed(0)} km/h',
                                       c.textMuted),
-                                // Show custom speed limit badge if configured
                                 if (widget.vehicleConfig != null &&
                                     (widget.alert.type == AlertType.overspeed ||
                                      widget.alert.type == AlertType.extremeOverspeed))
@@ -2234,7 +2501,6 @@ class _AlertCardState extends State<_AlertCard>
                   ],
                 ),
               ),
-              // Footer with additional info
               Container(
                 padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
                 decoration: BoxDecoration(
@@ -2243,7 +2509,6 @@ class _AlertCardState extends State<_AlertCard>
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    // POC name if available
                     if ((widget.alert.pocName ?? '').isNotEmpty) ...[
                       Row(mainAxisSize: MainAxisSize.min, children: [
                         Icon(Icons.person_rounded, color: c.textMuted, size: 11),
@@ -2259,7 +2524,6 @@ class _AlertCardState extends State<_AlertCard>
                         ),
                       ]),
                     ],
-                    // Status indicator
                     if (widget.alert.isAcknowledged)
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -2381,7 +2645,6 @@ class _AlertDetailsSheet extends StatelessWidget {
                     color: c.border, borderRadius: BorderRadius.circular(10)),
               ),
             ),
-            // Header
             Row(children: [
               Container(
                 padding: const EdgeInsets.all(12),
@@ -2418,7 +2681,6 @@ class _AlertDetailsSheet extends StatelessWidget {
               ),
             ]),
             const SizedBox(height: 16),
-            // Message
             Container(
               width: double.infinity,
               padding: const EdgeInsets.all(12),
@@ -2431,7 +2693,6 @@ class _AlertDetailsSheet extends StatelessWidget {
                   color: c.textPrimary, fontSize: 12, height: 1.6)),
             ),
             const SizedBox(height: 16),
-            // Details grid
             GridView.count(
               crossAxisCount: 2, shrinkWrap: true,
               mainAxisSpacing: 12, crossAxisSpacing: 12,
@@ -2458,7 +2719,6 @@ class _AlertDetailsSheet extends StatelessWidget {
               ],
             ),
 
-            // Geofence details section
             if (_isGeofenceAlert) ...[
               const SizedBox(height: 16),
               Container(
@@ -2502,7 +2762,6 @@ class _AlertDetailsSheet extends StatelessWidget {
               ),
             ],
 
-            // Vehicle config summary (if available)
             if (vehicleConfig != null) ...[
               const SizedBox(height: 16),
               Container(
@@ -2536,7 +2795,6 @@ class _AlertDetailsSheet extends StatelessWidget {
               ),
             ],
 
-            // Coordinates
             if (alert.hasLocation) ...[
               const SizedBox(height: 12),
               Container(
@@ -2624,4 +2882,381 @@ class _AlertDetailsSheet extends StatelessWidget {
           ],
         ),
       );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 🆕 v4.0: 90-DAY ALERT HISTORY VIEWER
+// ═════════════════════════════════════════════════════════════════════════════
+class _AlertHistoryScreen extends StatefulWidget {
+  const _AlertHistoryScreen();
+
+  @override
+  State<_AlertHistoryScreen> createState() => _AlertHistoryScreenState();
+}
+
+class _AlertHistoryScreenState extends State<_AlertHistoryScreen> {
+  late Future<List<AlertModel>> _future;
+  DateTimeRange? _range;
+  String? _vehicleFilterId;
+  AlertPriority? _priorityFilter;
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    _range = DateTimeRange(
+      start: now.subtract(const Duration(days: 30)),
+      end:   now,
+    );
+    _load();
+  }
+
+  void _load() {
+    setState(() => _loading = true);
+    _future = AlertHistoryStore.instance.loadByDateRange(
+      from: _range!.start,
+      to:   _range!.end.add(const Duration(days: 1)),
+      vehicleId: _vehicleFilterId,
+      limit: 5000,
+    ).whenComplete(() {
+      if (mounted) setState(() => _loading = false);
+    });
+  }
+
+  Future<void> _pickDateRange() async {
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime.now().subtract(const Duration(days: 90)),
+      lastDate:  DateTime.now(),
+      initialDateRange: _range,
+      builder: (ctx, child) => Theme(
+        data: Theme.of(ctx).copyWith(
+          colorScheme: ColorScheme.fromSeed(seedColor: _kBlue),
+        ),
+        child: child!,
+      ),
+    );
+    if (picked != null && mounted) {
+      _range = picked;
+      _load();
+    }
+  }
+
+  void _pickVehicleFilter() {
+    final fleet = context.read<FleetProvider>();
+    if (fleet.vehicles.isEmpty) return;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppColors.of(context).cardMid,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (_) => _VehiclePickerSheet(
+        vehicles: fleet.vehicles,
+        configs:  const {},
+        title:    'Filter by Vehicle',
+        subtitle: 'Show history for one vehicle',
+        currentSelectedId: _vehicleFilterId,
+        showAllOption: true,
+        onVehicleSelected: (vehicle) {
+          Navigator.pop(context);
+          setState(() => _vehicleFilterId = vehicle == null ? null : vehicle.id);
+          _load();
+        },
+      ),
+    );
+  }
+
+  Future<void> _exportCsv(List<AlertModel> alerts) async {
+    if (alerts.isEmpty) return;
+    try {
+      final rows = <List<dynamic>>[
+        [
+          'Date', 'Time', 'Title', 'Vehicle Name', 'Vehicle Reg', 'Type',
+          'Priority', 'Message', 'Speed (km/h)', 'Latitude', 'Longitude',
+          'POC Name', 'POC Contact', 'Acknowledged',
+        ],
+        ...alerts.map((a) => [
+          DateFormat('yyyy-MM-dd').format(a.timestamp),
+          DateFormat('HH:mm:ss').format(a.timestamp),
+          a.title, a.vehicleName, a.vehicleReg, a.type.name, a.priority.name,
+          a.message,
+          a.speed?.toStringAsFixed(1) ?? '',
+          a.latitude?.toStringAsFixed(6) ?? '',
+          a.longitude?.toStringAsFixed(6) ?? '',
+          a.pocName ?? '', a.pocContact ?? '',
+          a.isAcknowledged ? 'Yes' : 'No',
+        ]),
+      ];
+      final csv = const ListToCsvConverter().convert(rows);
+      final dir = await getTemporaryDirectory();
+      final fname = 'nviq_history_${DateFormat('yyyyMMdd_HHmmss').format(DateTime.now())}.csv';
+      final file = File('${dir.path}/$fname');
+      await file.writeAsString(csv);
+      await Share.shareXFiles(
+        [XFile(file.path)],
+        subject: 'NVIQ Alert History',
+        text: 'Exported ${alerts.length} alerts from NVIQ',
+      );
+    } catch (_) {}
+  }
+
+  Color _severityColor(AlertPriority p) => switch (p) {
+    AlertPriority.critical => _kRed,
+    AlertPriority.high     => _kOrange,
+    AlertPriority.medium   => _kAmber,
+    AlertPriority.low      => _kGreen,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    return Scaffold(
+      backgroundColor: c.bg,
+      appBar: AppBar(
+        backgroundColor: c.card,
+        elevation: 0,
+        title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Alert History', style: GoogleFonts.rajdhani(
+              color: c.textPrimary, fontWeight: FontWeight.w700, fontSize: 18)),
+          Text('${DateFormat('dd MMM').format(_range!.start)} – ${DateFormat('dd MMM yyyy').format(_range!.end)}',
+              style: GoogleFonts.rajdhani(color: c.textMuted, fontSize: 11)),
+        ]),
+        actions: [
+          IconButton(
+            icon: Stack(clipBehavior: Clip.none, children: [
+              Icon(Icons.directions_car_rounded,
+                  color: _vehicleFilterId != null ? _kBlue : c.textMuted, size: 20),
+              if (_vehicleFilterId != null)
+                Positioned(
+                  right: -2, top: -2,
+                  child: Container(
+                    width: 7, height: 7,
+                    decoration: BoxDecoration(
+                      color: _kBlue, shape: BoxShape.circle,
+                      border: Border.all(color: c.card, width: 1.5),
+                    ),
+                  ),
+                ),
+            ]),
+            tooltip: 'Filter by vehicle',
+            onPressed: _pickVehicleFilter,
+          ),
+          IconButton(
+            icon: Icon(Icons.date_range_rounded, color: c.textMuted, size: 20),
+            tooltip: 'Pick date range',
+            onPressed: _pickDateRange,
+          ),
+        ],
+      ),
+      body: FutureBuilder<List<AlertModel>>(
+        future: _future,
+        builder: (_, snap) {
+          if (!snap.hasData || _loading) {
+            return const Center(child: CircularProgressIndicator(color: _kBlue));
+          }
+          var alerts = snap.data!;
+          if (_priorityFilter != null) {
+            alerts = alerts.where((a) => a.priority == _priorityFilter).toList();
+          }
+          return Column(children: [
+            // Summary banner
+            Container(
+              margin: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(colors: [
+                  _kBlue.withOpacity(0.10), _kPurple.withOpacity(0.08),
+                ]),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: _kBlue.withOpacity(0.25)),
+              ),
+              child: Row(children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: _kBlue.withOpacity(0.18),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(Icons.history_rounded,
+                      color: _kBlue, size: 18),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('${alerts.length} alerts found',
+                        style: GoogleFonts.rajdhani(
+                            color: c.textPrimary, fontSize: 14,
+                            fontWeight: FontWeight.w700)),
+                    Text('90-day persistent history',
+                        style: GoogleFonts.rajdhani(
+                            color: c.textMuted, fontSize: 10)),
+                  ]),
+                ),
+                if (alerts.isNotEmpty)
+                  IconButton(
+                    icon: const Icon(Icons.download_rounded, color: _kGreen, size: 20),
+                    tooltip: 'Export to CSV',
+                    onPressed: () => _exportCsv(alerts),
+                  ),
+              ]),
+            ),
+            // Priority filter chips
+            SizedBox(
+              height: 40,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                children: [
+                  _historyChip(c, 'All', null),
+                  _historyChip(c, 'Critical', AlertPriority.critical),
+                  _historyChip(c, 'High',     AlertPriority.high),
+                  _historyChip(c, 'Medium',   AlertPriority.medium),
+                  _historyChip(c, 'Low',      AlertPriority.low),
+                ],
+              ),
+            ),
+            const SizedBox(height: 4),
+            Expanded(
+              child: alerts.isEmpty
+                  ? Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(20),
+                            decoration: BoxDecoration(
+                                color: c.border.withOpacity(0.4),
+                                shape: BoxShape.circle),
+                            child: Icon(Icons.event_busy_rounded,
+                                color: c.textMuted, size: 48),
+                          ),
+                          const SizedBox(height: 16),
+                          Text('No alerts in this range',
+                              style: GoogleFonts.rajdhani(
+                                  color: c.textSub, fontSize: 14,
+                                  fontWeight: FontWeight.w700)),
+                          const SizedBox(height: 4),
+                          Text('Try a different date range',
+                              style: GoogleFonts.rajdhani(
+                                  color: c.textMuted, fontSize: 11)),
+                        ],
+                      ),
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                      itemCount: alerts.length,
+                      itemBuilder: (_, i) {
+                        final a = alerts[i];
+                        final color = _severityColor(a.priority);
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: c.card,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: c.border),
+                          ),
+                          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: color.withOpacity(0.12),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: color.withOpacity(0.25)),
+                              ),
+                              child: Icon(a.theme.icon, color: color, size: 14),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(children: [
+                                    Expanded(
+                                      child: Text(a.title,
+                                          style: GoogleFonts.rajdhani(
+                                              color: c.textPrimary,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w700),
+                                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                                    ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: color.withOpacity(0.12),
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(color: color.withOpacity(0.25)),
+                                      ),
+                                      child: Text(a.priorityLabel,
+                                          style: GoogleFonts.rajdhani(
+                                              color: color, fontSize: 8,
+                                              fontWeight: FontWeight.w800)),
+                                    ),
+                                  ]),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                      '${a.vehicleReg} · ${DateFormat('dd MMM yyyy HH:mm').format(a.timestamp)}',
+                                      style: GoogleFonts.rajdhani(
+                                          color: c.textMuted, fontSize: 10)),
+                                  const SizedBox(height: 6),
+                                  Text(a.message,
+                                      style: GoogleFonts.rajdhani(
+                                          color: c.textSub, fontSize: 11,
+                                          height: 1.4),
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis),
+                                  if (a.isAcknowledged) ...[
+                                    const SizedBox(height: 6),
+                                    Row(mainAxisSize: MainAxisSize.min, children: [
+                                      const Icon(Icons.check_circle_rounded,
+                                          color: _kGreen, size: 10),
+                                      const SizedBox(width: 3),
+                                      Text('Acknowledged',
+                                          style: GoogleFonts.rajdhani(
+                                              color: _kGreen, fontSize: 9,
+                                              fontWeight: FontWeight.w700)),
+                                    ]),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ]),
+                        );
+                      },
+                    ),
+            ),
+          ]);
+        },
+      ),
+    );
+  }
+
+  Widget _historyChip(AppColorScheme c, String label, AlertPriority? p) {
+    final isActive = _priorityFilter == p;
+    final color = p == null ? _kBlue : _severityColor(p);
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: GestureDetector(
+        onTap: () => setState(() => _priorityFilter = isActive ? null : p),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: isActive ? color.withOpacity(0.18) : c.card,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+                color: isActive ? color.withOpacity(0.50) : c.border),
+          ),
+          child: Center(
+            child: Text(label, style: GoogleFonts.rajdhani(
+                color: isActive ? color : c.textMuted,
+                fontSize: 11, fontWeight: FontWeight.w700)),
+          ),
+        ),
+      ),
+    );
+  }
 }

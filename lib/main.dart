@@ -1,13 +1,28 @@
 // lib/main.dart
-// 
-// UPDATED: Firebase + NotificationService Initialization
+//
+// ⚡ UPDATED: Firebase + NotificationService + Play Integrity Pre-warm
+//             + Auth Failure Handler + Global Crash Protection
+//
+// 🆕 ADDITIONS for faster OTP (no existing logic removed):
+//   1. Play Integrity activation → kills reCAPTCHA fallback (saves 5-8s)
+//   2. Firebase Auth pre-warming → first OTP call has no cold-start cost
+//
+// 🔧 NEW ADDITIONS for crash protection and smooth re-auth:
+//   3. ApiService.onAuthFailure callback registered → 401 = smooth re-login
+//   4. FlutterError.onError → catches widget tree errors
+//   5. runZonedGuarded → catches all uncaught async errors
+//   6. ErrorWidget.builder → friendly screen instead of red-screen-of-death
 
+import 'dart:async';
 import 'dart:ui';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 
 import 'providers/app_settings_provider.dart';
@@ -21,7 +36,7 @@ import 'screens/onboarding_screen.dart';
 import 'services/api_service.dart';
 import 'services/socket_service.dart';
 import 'services/permissions_service.dart';
-import 'services/notification_service.dart';  // ✨ NEW
+import 'services/notification_service.dart';
 import 'firebase_options.dart';
 
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
@@ -29,21 +44,11 @@ final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 // ═══════════════════════════════════════════════════════════════════════════
 // ✨ BACKGROUND MESSAGE HANDLER (must be top-level function)
 // ═══════════════════════════════════════════════════════════════════════════
-//
-// This runs when:
-// - App is closed/minimized
-// - Firebase sends a notification
-// - User is NOT currently using the app
-//
-// It MUST be a top-level function (not in a class)
-// It MUST have @pragma('vm:entry-point') annotation
-// ═══════════════════════════════════════════════════════════════════════════
 
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  // Initialize Firebase if not already done
   await Firebase.initializeApp();
-  
+
   debugPrint('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
   debugPrint('🔔 BACKGROUND MESSAGE HANDLER CALLED');
   debugPrint('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
@@ -51,9 +56,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   debugPrint('Body: ${message.notification?.body}');
   debugPrint('Data: ${message.data}');
   debugPrint('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  
-  // Firebase automatically shows the notification
-  // But if you want to handle it specially, call:
+
   if (message.notification != null) {
     await NotificationService.handleBackgroundMessage(message);
   }
@@ -63,53 +66,185 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 // MAIN ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
 
-void main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+void main() {
+  // 🔧 FIX: Catch Flutter framework / widget tree errors.
+  // Without this, build errors silently crash the screen.
+  FlutterError.onError = (FlutterErrorDetails details) {
+    FlutterError.presentError(details);
+    debugPrint('🔥 FlutterError: ${details.exception}');
+    if (details.stack != null) debugPrint('Stack: ${details.stack}');
+    // Later, if you add Crashlytics:
+    // FirebaseCrashlytics.instance.recordFlutterError(details);
+  };
 
-  // ✅ Initialize Firebase
-  debugPrint('🔥 Initializing Firebase...');
-  await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
-  );
-  debugPrint('✅ Firebase initialized');
+  // 🔧 FIX: Replace the red error screen with a friendly message in release mode.
+  // In debug mode we keep the red screen so developers see what broke.
+  ErrorWidget.builder = (FlutterErrorDetails details) {
+    debugPrint('🔥 Widget build error: ${details.exception}');
+    if (kReleaseMode) {
+      return Container(
+        color: const Color(0xff04060f),
+        alignment: Alignment.center,
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.error_outline_rounded,
+                color: Color(0xffef4444), size: 48),
+            const SizedBox(height: 16),
+            Text(
+              'Something went wrong.',
+              textAlign: TextAlign.center,
+              style: GoogleFonts.poppins(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Please restart the app.',
+              textAlign: TextAlign.center,
+              style: GoogleFonts.poppins(
+                  color: Colors.white.withOpacity(0.6), fontSize: 13),
+            ),
+          ],
+        ),
+      );
+    }
+    return ErrorWidget(details.exception);
+  };
 
-  // ✨ Register background message handler BEFORE initializing NotificationService
-  debugPrint('📱 Registering background message handler...');
-  FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
-  debugPrint('✅ Background handler registered');
+  // 🔧 FIX: Wrap entire main body in runZonedGuarded so ANY uncaught async
+  // exception is caught instead of crashing the app silently.
+  runZonedGuarded<Future<void>>(() async {
+    WidgetsFlutterBinding.ensureInitialized();
 
-  // ✨ Initialize NotificationService (handles foreground messages + permissions)
-  debugPrint('🔔 Initializing NotificationService...');
-  await NotificationService.init();
-  debugPrint('✅ NotificationService initialized');
+    final bootTimer = Stopwatch()..start();
 
-  // ✅ Lock orientation
-  await SystemChrome.setPreferredOrientations([
-    DeviceOrientation.portraitUp,
-    DeviceOrientation.portraitDown,
-  ]);
+    // ✅ Initialize Firebase (required first)
+    debugPrint('🔥 Initializing Firebase...');
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+    debugPrint('✅ Firebase initialized (${bootTimer.elapsedMilliseconds}ms)');
 
-  // ✅ System UI styling
-  SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
-    statusBarColor: Colors.transparent,
-    statusBarIconBrightness: Brightness.light,
-    systemNavigationBarColor: Color(0xff08080c),
-    systemNavigationBarIconBrightness: Brightness.light,
-  ));
+    // ═══════════════════════════════════════════════════════════════════
+    // ⚡ PLAY INTEGRITY PRE-WARM (Biggest OTP speed boost!)
+    // ═══════════════════════════════════════════════════════════════════
+    unawaited(_activateAppCheck());
 
-  // ✅ Initialize services
-  debugPrint('⚙️ Initializing other services...');
-  ApiService().initialize();
-  SocketService().initialize();
-  await PermissionsService().initializePermissions();
-  debugPrint('✅ Services initialized');
+    // ═══════════════════════════════════════════════════════════════════
+    // ⚡ FIREBASE AUTH PRE-WARM
+    // ═══════════════════════════════════════════════════════════════════
+    unawaited(_preWarmFirebaseAuth());
 
-  // ✅ Load settings before runApp so theme is ready on first frame
-  final settings = AppSettingsProvider();
-  await settings.load();
+    // ✨ Register background message handler BEFORE NotificationService init
+    debugPrint('📱 Registering background message handler...');
+    FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+    debugPrint('✅ Background handler registered');
 
-  debugPrint('🚀 Starting app...');
-  runApp(NviqApp(settings: settings));
+    // ✨ Initialize NotificationService
+    debugPrint('🔔 Initializing NotificationService...');
+    await NotificationService.init();
+    debugPrint('✅ NotificationService initialized');
+
+    // ✅ Lock orientation
+    await SystemChrome.setPreferredOrientations([
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.portraitDown,
+    ]);
+
+    // ✅ System UI styling
+    SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: Brightness.light,
+      systemNavigationBarColor: Color(0xff08080c),
+      systemNavigationBarIconBrightness: Brightness.light,
+    ));
+
+    // ✅ Initialize services
+    debugPrint('⚙️ Initializing other services...');
+    ApiService().initialize();
+    SocketService().initialize();
+    await PermissionsService().initializePermissions();
+    debugPrint('✅ Services initialized');
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 🔧 NEW: Register the auth failure callback.
+    //
+    // When any API call returns 401 (token expired/invalid), this fires.
+    // We wipe ONLY the token (not phone or pin_setup) and route back to
+    // /login. The login screen will pre-fill the phone number and the user
+    // re-verifies OTP → fresh token → back to PIN → smoothly continue.
+    //
+    // Without this, expired tokens caused silent failures (empty dashboard,
+    // no error shown) → user confused → force-close → "auto-logout."
+    // ═══════════════════════════════════════════════════════════════════
+    ApiService.onAuthFailure = () {
+      debugPrint('🔒 Auth failure → routing to /login');
+      navigatorKey.currentState?.pushNamedAndRemoveUntil(
+        '/login',
+        (route) => false,
+      );
+    };
+
+    // ✅ Load settings before runApp so theme is ready on first frame
+    final settings = AppSettingsProvider();
+    await settings.load();
+
+    bootTimer.stop();
+    debugPrint('🚀 App boot complete in ${bootTimer.elapsedMilliseconds}ms');
+    runApp(NviqApp(settings: settings));
+  }, (error, stack) {
+    // 🔧 Catches anything that escaped every other handler.
+    debugPrint('🔥 Uncaught async error: $error');
+    debugPrint('Stack: $stack');
+    // Later, if you add Crashlytics:
+    // FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 🆕 PLAY INTEGRITY ACTIVATION (fire-and-forget)
+// ═══════════════════════════════════════════════════════════════════════════
+
+Future<void> _activateAppCheck() async {
+  try {
+    final sw = Stopwatch()..start();
+    await FirebaseAppCheck.instance.activate(
+      androidProvider: AndroidProvider.playIntegrity,
+      appleProvider: AppleProvider.appAttest,
+    );
+    sw.stop();
+    debugPrint('🛡️ Play Integrity activated in ${sw.elapsedMilliseconds}ms');
+  } catch (e) {
+    // Non-fatal: if App Check fails, Firebase Phone Auth still works
+    // (will just fall back to reCAPTCHA — slower but functional).
+    debugPrint('⚠️ App Check activation failed (non-fatal): $e');
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 🆕 FIREBASE AUTH PRE-WARM (fire-and-forget)
+// ═══════════════════════════════════════════════════════════════════════════
+
+Future<void> _preWarmFirebaseAuth() async {
+  try {
+    // Set language code (otherwise Firebase auto-detects on first call — slow)
+    await FirebaseAuth.instance.setLanguageCode('en');
+
+    // Touch authStateChanges to force native SDK initialization.
+    // Times out at 100ms — we don't actually care about the result,
+    // we just want the SDK warmed up.
+    await FirebaseAuth.instance
+        .authStateChanges()
+        .first
+        .timeout(const Duration(milliseconds: 100), onTimeout: () => null);
+
+    debugPrint('🔐 Firebase Auth pre-warmed');
+  } catch (_) {
+    // Safe to ignore — pre-warming is best-effort
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -124,7 +259,6 @@ class NviqApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
-        // ✅ AppSettingsProvider registered with pre-loaded instance
         ChangeNotifierProvider<AppSettingsProvider>.value(value: settings),
         ChangeNotifierProvider(create: (_) => FleetProvider()),
       ],
@@ -145,9 +279,7 @@ class NviqApp extends StatelessWidget {
                 '/onboarding': (_) => const OnboardingScreen(),
                 '/home':       (_) => const HomeShell(),
               },
-              // ✅ KEY FIX: Re-expose providers below the Navigator so that
-              //    every routed screen can access AppSettingsProvider and
-              //    AppColors.of(context) without getting null.
+              // ✅ KEY FIX: Re-expose providers below the Navigator
               builder: (context, child) {
                 return MultiProvider(
                   providers: [

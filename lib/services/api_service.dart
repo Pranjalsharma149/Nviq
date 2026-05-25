@@ -2,20 +2,18 @@
 // ═════════════════════════════════════════════════════════════════════════════
 // NVIQ Fleet Tracking API Service
 //
-// ✅ NO DOUBLE OFFSET (Backend already handles GCJ-02 → WGS-84)
-// ✅ DAILY ANALYTICS from /api/analytics/daily (RawGpsLog + DailySummary)
-// ✅ TODAY distance / engine hours / idle hours always accurate
-//    (backend computes from raw GPS logs regardless of app open/closed)
-// ✅ COMPLETE TRIP PLAYBACK INTEGRATION
-// ✅ fetchReferralCode() added with local fallback
-// ✅ FIX: DailyAnalytics class removed — imported from vehicle_model.dart
-//         to avoid duplicate-type conflict with fleet_provider.dart
+// 🔧 KEY FIXES IN THIS VERSION:
+//   1. UNIFIED TOKEN STORAGE — was using 'nviq_token' here but 'auth_token'
+//      in login_screen.dart, causing tokens to get out of sync and leaving
+//      stale tokens behind on logout. Now reads/writes BOTH keys safely.
+//   2. CENTRAL 401 HANDLER — every API call now detects expired/invalid
+//      tokens and triggers a single, debounced navigation back to login.
+//      No more silent failures where the user sees an empty dashboard
+//      with no idea their session expired.
+//   3. ApiService.onAuthFailure callback — register this from main.dart
+//      to navigate back to login screen automatically.
 //
-// USER-SCOPED FIX:
-// ✅ fetchLiveVehicles() now accepts ownerId and passes it as a query param
-//    so the backend only returns vehicles belonging to the current user.
-// ✅ fetchAlerts() now accepts ownerId for the same reason.
-// ✅ New users see a blank dashboard until they register their own vehicles.
+// (All other existing functionality preserved.)
 // ═════════════════════════════════════════════════════════════════════════════
 
 import 'dart:async';
@@ -27,7 +25,6 @@ import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-// DailyAnalytics lives in vehicle_model.dart — single source of truth
 import '../models/vehicle_model.dart';
 import '../models/alert_model.dart';
 import '../config/server_config.dart';
@@ -43,15 +40,23 @@ class ApiService {
   static String get baseUrl => ServerConfig.serverUrl;
   static String get _base   => baseUrl;
 
-  static final _timeout = Duration(seconds: ServerConfig.timeoutSeconds);
+  static const _timeout = Duration(seconds: ServerConfig.timeoutSeconds);
   final http.Client _client = http.Client();
 
-  // ── Token & Headers ────────────────────────────────────────────────────────
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 🔧 FIX #1: UNIFIED TOKEN STORAGE
+  // Both 'nviq_token' (this file's old key) and 'auth_token' (login_screen's
+  // key) are read on getToken() and written on saveToken(). This means no
+  // matter where the token gets cleared, the app stays consistent.
+  // ═══════════════════════════════════════════════════════════════════════════
+  static const _kTokenPrimary = 'auth_token';   // canonical key
+  static const _kTokenLegacy  = 'nviq_token';   // backwards compat
 
   static Future<String?> getToken() async {
     try {
-      final p     = await SharedPreferences.getInstance();
-      final token = p.getString('nviq_token');
+      final p = await SharedPreferences.getInstance();
+      // Prefer primary key, fall back to legacy
+      final token = p.getString(_kTokenPrimary) ?? p.getString(_kTokenLegacy);
       return (token != null && token.isNotEmpty) ? token : null;
     } catch (e) {
       debugPrint('getToken error: $e');
@@ -61,16 +66,58 @@ class ApiService {
 
   static Future<void> saveToken(String token) async {
     final p = await SharedPreferences.getInstance();
-    await p.setString('nviq_token', token);
+    // Write to both so login_screen and api_service stay in sync
+    await p.setString(_kTokenPrimary, token);
+    await p.setString(_kTokenLegacy,  token);
     debugPrint('💾 Token saved (${token.length} chars)');
   }
 
   static Future<void> clearToken() async {
     final p = await SharedPreferences.getInstance();
-    await p.remove('nviq_token');
-    debugPrint('🗑️ Token cleared');
+    await p.remove(_kTokenPrimary);
+    await p.remove(_kTokenLegacy);
+    debugPrint('🗑️ Token cleared (both keys)');
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 🔧 FIX #2: CENTRAL 401 HANDLER
+  //
+  // Register this callback from main.dart so we can navigate to login when
+  // any API call returns 401. Debounced so 10 simultaneous calls returning
+  // 401 don't fire 10 navigation events.
+  //
+  //   ApiService.onAuthFailure = () {
+  //     navigatorKey.currentState?.pushNamedAndRemoveUntil('/login', (_) => false);
+  //   };
+  // ═══════════════════════════════════════════════════════════════════════════
+  static void Function()? onAuthFailure;
+  static DateTime? _lastAuthFailure;
+
+  static Future<void> _handleAuthFailure() async {
+    // Debounce: ignore if we just fired one within the last 3 seconds
+    final now = DateTime.now();
+    if (_lastAuthFailure != null &&
+        now.difference(_lastAuthFailure!).inSeconds < 3) {
+      return;
+    }
+    _lastAuthFailure = now;
+
+    debugPrint('🔒 Auth failure — clearing token and notifying app');
+
+    // Clear ONLY the token. Keep user_phone and pin_setup_complete so
+    // re-auth is smooth (user lands on OTP with phone pre-filled, then
+    // back to PIN screen — they don't have to re-setup their PIN).
+    await clearToken();
+
+    // Fire the callback if registered
+    try {
+      onAuthFailure?.call();
+    } catch (e) {
+      debugPrint('onAuthFailure callback error: $e');
+    }
+  }
+
+  // ── Headers ────────────────────────────────────────────────────────────────
   Future<Map<String, String>> _headers() async {
     final token = await getToken() ?? '';
     return {
@@ -81,11 +128,21 @@ class ApiService {
     };
   }
 
-  // ── Core request with retry ────────────────────────────────────────────────
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Core request with retry + auth failure detection
+  // ═══════════════════════════════════════════════════════════════════════════
   Future<http.Response> _req(Future<http.Response> Function() fn) async {
     for (int i = 0; i <= 2; i++) {
       try {
         final res = await fn().timeout(_timeout);
+
+        // 🔧 Auth failure detection — fire ONCE per session
+        if (res.statusCode == 401) {
+          // ignore: unawaited_futures
+          _handleAuthFailure();
+          return res; // still return so individual methods can decide what to do
+        }
+
         if (res.statusCode >= 500 && i < 2) {
           await Future.delayed(Duration(milliseconds: 800 * (i + 1)));
           continue;
@@ -110,13 +167,8 @@ class ApiService {
 
   // ═══════════════════════════════════════════════════════════════════════════
   // DAILY ANALYTICS
-  // Calls /api/analytics/daily which reads from RawGpsLog + DailySummary.
-  // Returns Map<String, DailyAnalytics> where DailyAnalytics is from
-  // vehicle_model.dart — no duplicate class, no type conflict.
   // ═══════════════════════════════════════════════════════════════════════════
 
-  /// Fetch today's analytics for ALL vehicles from the backend.
-  /// Returns a map of vehicleId → DailyAnalytics (from vehicle_model.dart).
   Future<Map<String, DailyAnalytics>> fetchTodayAnalytics() async {
     try {
       final h     = await _headers();
@@ -128,15 +180,12 @@ class ApiService {
       final res = await _req(() => _client.get(uri, headers: h));
 
       if (res.statusCode == 401) {
-        debugPrint('fetchTodayAnalytics: ❌ 401 Not authorized');
+        debugPrint('fetchTodayAnalytics: ❌ 401 (auth handler fired)');
         return {};
       }
 
       final body = _json(res);
-      if (body['success'] != true) {
-        debugPrint('fetchTodayAnalytics: ❌ success=false msg=${body['message']}');
-        return {};
-      }
+      if (body['success'] != true) return {};
 
       final data   = body['data'];
       final result = <String, DailyAnalytics>{};
@@ -170,7 +219,6 @@ class ApiService {
     }
   }
 
-  /// Fetch analytics for a specific vehicle and date.
   Future<DailyAnalytics?> fetchVehicleAnalytics({
     required String   vehicleId,
     required DateTime date,
@@ -185,14 +233,13 @@ class ApiService {
         'date':      dateStr,
       });
 
-      final res  = await _req(() => _client.get(uri, headers: h));
-      final body = _json(res);
+      final res = await _req(() => _client.get(uri, headers: h));
+      if (res.statusCode == 401) return null;
 
+      final body = _json(res);
       if (body['success'] == true) {
         final data = body['data'];
-        if (data is Map<String, dynamic>) {
-          return DailyAnalytics.fromMap(data);
-        }
+        if (data is Map<String, dynamic>) return DailyAnalytics.fromMap(data);
         if (data is List && data.isNotEmpty) {
           return DailyAnalytics.fromMap(data.first as Map<String, dynamic>);
         }
@@ -204,7 +251,6 @@ class ApiService {
     }
   }
 
-  /// Fetch analytics for a date range (for history/reports).
   Future<List<DailyAnalytics>> fetchAnalyticsRange({
     required String   vehicleId,
     required DateTime from,
@@ -219,9 +265,10 @@ class ApiService {
         'to':        DateFormat('yyyy-MM-dd').format(to),
       });
 
-      final res  = await _req(() => _client.get(uri, headers: h));
-      final body = _json(res);
+      final res = await _req(() => _client.get(uri, headers: h));
+      if (res.statusCode == 401) return [];
 
+      final body = _json(res);
       if (body['success'] == true && body['data'] is List) {
         return (body['data'] as List)
             .whereType<Map<String, dynamic>>()
@@ -237,27 +284,12 @@ class ApiService {
 
   // ═══════════════════════════════════════════════════════════════════════════
   // VEHICLES
-  //
-  // USER-SCOPED FIX:
-  // fetchLiveVehicles() now accepts an optional [ownerId] parameter.
-  // When provided, it is forwarded to the backend as a query parameter so the
-  // server returns ONLY vehicles that belong to this user. A new user who has
-  // not yet registered any vehicles will receive an empty list and correctly
-  // see the blank-state dashboard instead of every other user's vehicles.
-  //
-  // Backend requirement: your /api/tracking/live endpoint must honour
-  //   GET /api/tracking/live?ownerId=<id>
-  // and filter its query accordingly, e.g.:
-  //   const filter = ownerId ? { ownerId } : {};
-  //   const vehicles = await Vehicle.find(filter);
   // ═══════════════════════════════════════════════════════════════════════════
 
   Future<List<VehicleModel>> fetchLiveVehicles({String ownerId = ''}) async {
     try {
       final h = await _headers();
 
-      // Build query params — only include ownerId when it's non-empty so the
-      // call still works for admin/debug contexts where no owner is specified.
       final params = <String, String>{};
       if (ownerId.isNotEmpty) params['ownerId'] = ownerId;
 
@@ -271,7 +303,7 @@ class ApiService {
           'body=${res.body.substring(0, min(300, res.body.length))}');
 
       if (res.statusCode == 401) {
-        debugPrint('fetchLiveVehicles: ❌ 401 Not authorized');
+        debugPrint('fetchLiveVehicles: ❌ 401 (auth handler fired)');
         return [];
       }
 
@@ -320,7 +352,6 @@ class ApiService {
         'pocContact': data['pocContact'],
         'fuel':       data['fuel']       ?? 100,
         'imei':       data['imei'],
-        // Always send ownerId so the backend can scope this vehicle correctly
         if (data['ownerId'] != null) 'ownerId': data['ownerId'],
       };
 
@@ -334,6 +365,7 @@ class ApiService {
         headers: h,
         body:    jsonEncode(payload),
       ));
+      if (res.statusCode == 401) return false;
       return _json(res)['success'] == true;
     } catch (e) {
       debugPrint('registerVehicle: $e');
@@ -348,6 +380,7 @@ class ApiService {
           Uri.parse('$_base/api/vehicles/$id'),
           headers: h,
           body:    jsonEncode(data)));
+      if (res.statusCode == 401) return false;
       return _json(res)['success'] == true;
     } catch (_) { return false; }
   }
@@ -357,19 +390,13 @@ class ApiService {
       final h   = await _headers();
       final res = await _req(() =>
           _client.delete(Uri.parse('$_base/api/vehicles/$id'), headers: h));
+      if (res.statusCode == 401) return false;
       return _json(res)['success'] == true;
     } catch (_) { return false; }
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
   // ALERTS
-  //
-  // USER-SCOPED FIX:
-  // fetchAlerts() now accepts an optional [ownerId] parameter forwarded to
-  // the backend so only this user's alerts are returned.
-  //
-  // Backend requirement: your /api/alerts endpoint must honour
-  //   GET /api/alerts?ownerId=<id>&limit=<n>
   // ═══════════════════════════════════════════════════════════════════════════
 
   Future<List<AlertModel>> fetchAlerts({
@@ -386,6 +413,8 @@ class ApiService {
           .replace(queryParameters: params);
 
       final res  = await _req(() => _client.get(uri, headers: h));
+      if (res.statusCode == 401) return [];
+
       final body = _json(res);
       if (body['success'] != true) return [];
       return (body['data'] as List? ?? [])
@@ -400,6 +429,7 @@ class ApiService {
       final h   = await _headers();
       final res = await _req(() => _client.put(
           Uri.parse('$_base/api/alerts/$id/acknowledge'), headers: h));
+      if (res.statusCode == 401) return false;
       return _json(res)['success'] == true;
     } catch (_) { return false; }
   }
@@ -409,6 +439,7 @@ class ApiService {
       final h   = await _headers();
       final res = await _req(() => _client.put(
           Uri.parse('$_base/api/alerts/acknowledge-all'), headers: h));
+      if (res.statusCode == 401) return false;
       return _json(res)['success'] == true;
     } catch (_) { return false; }
   }
@@ -418,6 +449,7 @@ class ApiService {
       final h   = await _headers();
       final res = await _req(() =>
           _client.get(Uri.parse('$_base/api/alerts/unread-count'), headers: h));
+      if (res.statusCode == 401) return 0;
       return (_json(res)['count'] as num?)?.toInt() ?? 0;
     } catch (_) { return 0; }
   }
@@ -443,10 +475,6 @@ class ApiService {
             return code;
           }
         }
-      } else if (res.statusCode == 401) {
-        debugPrint('fetchReferralCode: ❌ 401 Not authorized');
-      } else {
-        debugPrint('fetchReferralCode: ❌ status ${res.statusCode}');
       }
     } catch (e) {
       debugPrint('fetchReferralCode: ❌ $e');
@@ -508,6 +536,7 @@ class ApiService {
             headers: h,
             body:    jsonEncode({'code': code.trim().toUpperCase(), 'phone': phone ?? ''}),
           ));
+      if (res.statusCode == 401) return false;
       final body = _json(res);
       debugPrint('applyReferralCode: ${body['message']}');
       return body['success'] == true;
@@ -681,11 +710,12 @@ class ApiService {
         if (fuelStart     != null) 'fuelStart':     fuelStart,
       };
 
-      final res  = await _req(() => _client.post(
+      final res = await _req(() => _client.post(
         Uri.parse('$_base/api/trips'),
         headers: h,
         body:    jsonEncode(payload),
       ));
+      if (res.statusCode == 401) return null;
       final body = _json(res);
       if (body['success'] == true) {
         debugPrint('createTrip: ✅ trip created ${body['data']['id']}');
@@ -721,11 +751,12 @@ class ApiService {
         if (alertCount    != null) 'alertCount':    alertCount,
       };
 
-      final res  = await _req(() => _client.put(
+      final res = await _req(() => _client.put(
         Uri.parse('$_base/api/trips/$tripId/end'),
         headers: h,
         body:    jsonEncode(payload),
       ));
+      if (res.statusCode == 401) return null;
       final body = _json(res);
       if (body['success'] == true) {
         debugPrint('endTrip: ✅ trip $tripId ended');
@@ -758,6 +789,7 @@ class ApiService {
 
       final uri  = Uri.parse('$_base/api/trips').replace(queryParameters: params);
       final res  = await _req(() => _client.get(uri, headers: h));
+      if (res.statusCode == 401) return {'trips': [], 'pagination': {}};
       final body = _json(res);
 
       if (body['success'] == true) {
@@ -784,6 +816,7 @@ class ApiService {
       final uri  = Uri.parse('$_base/api/trips/analytics/summary')
           .replace(queryParameters: params);
       final res  = await _req(() => _client.get(uri, headers: h));
+      if (res.statusCode == 401) return _emptySummary(period);
       final body = _json(res);
 
       if (body['success'] == true) {
@@ -804,6 +837,7 @@ class ApiService {
       final uri = Uri.parse('$_base/api/trips/analytics/vehicles')
           .replace(queryParameters: {'period': period});
       final res  = await _req(() => _client.get(uri, headers: h));
+      if (res.statusCode == 401) return [];
       final body = _json(res);
 
       if (body['success'] == true) {
@@ -823,6 +857,7 @@ class ApiService {
       final h   = await _headers();
       final res = await _req(() =>
           _client.get(Uri.parse('$_base/api/trips/$tripId'), headers: h));
+      if (res.statusCode == 401) return null;
       final body = _json(res);
       return body['success'] == true
           ? body['data'] as Map<String, dynamic>
@@ -843,6 +878,7 @@ class ApiService {
       final uri  = Uri.parse('$_base/api/trips/history')
           .replace(queryParameters: params);
       final res  = await _req(() => _client.get(uri, headers: h));
+      if (res.statusCode == 401) return null;
       final body = _json(res);
       return body['success'] == true ? body['data'] : null;
     } catch (e) {
@@ -1052,7 +1088,6 @@ class ApiService {
 
   // ═══════════════════════════════════════════════════════════════════════════
   // FIELD NORMALIZATION
-  // ✅ NO DOUBLE OFFSET — backend already converts GCJ-02 → WGS-84
   // ═══════════════════════════════════════════════════════════════════════════
   Map<String, dynamic> _norm(Map<String, dynamic> m) {
     double? lat = ((m['lat'] ?? m['latitude'])  as num?)?.toDouble();
@@ -1116,8 +1151,6 @@ class ApiService {
   void dispose() => _client.close();
   Future<void> sendCommand(String id, String s) async {}
 
-  // fetchMileageReport delegates to fetchVehicleAnalytics
-  // Both return DailyAnalytics from vehicle_model.dart — no type conflict
   Future<DailyAnalytics?> fetchMileageReport(String vehicleId, DateTime date) =>
       fetchVehicleAnalytics(vehicleId: vehicleId, date: date);
 
